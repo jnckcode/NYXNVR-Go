@@ -1,0 +1,10 @@
+﻿bin/
+*.exe
+data/*.db
+data/*.db-wal
+data/*.db-shm
+storage/recordings/*
+storage/snapshots/*
+models/*.onnx
+*.log
+.env

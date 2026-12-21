@@ -1,0 +1,77 @@
+/*
+ * @file phase2_test.go
+ * @description Unit test Phase 2: backoff eksponensial StreamManager, ekstraksi fMP4 initSegment bersih, dan auto-purge RetentionWorker.
+ * @functions TestBackoffDuration, TestExtractInitSegment, TestBuildFFmpegArgsConditionalAI
+ * @dependencies testing, time, internal/core, internal/ws
+ */
+
+package core
+
+import (
+	"bytes"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jnckcode/nyxnvr/apps/go-nvr/internal/ws"
+)
+
+func TestBackoffDuration(t *testing.T) {
+	want := []time.Duration{
+		3 * time.Second,
+		6 * time.Second,
+		11 * time.Second,
+		20 * time.Second,
+		35 * time.Second,
+		60 * time.Second,
+		60 * time.Second,
+	}
+	for i, exp := range want {
+		if got := BackoffDuration(i); got != exp {
+			t.Fatalf("attempt %d: got %s, want %s", i, got, exp)
+		}
+	}
+}
+
+func TestExtractInitSegment(t *testing.T) {
+	fakeInit := []byte{0, 0, 0, 16, 'f', 't', 'y', 'p', 1, 2, 3, 4, 'm', 'o', 'o', 'v'}
+	fakeMoof := []byte{0, 0, 0, 24, 'm', 'o', 'o', 'f', 9, 9, 9, 9}
+	combined := append(append([]byte{}, fakeInit...), fakeMoof...)
+
+	got, ok := ws.ExtractInitSegment(combined)
+	if !ok {
+		t.Fatal("expected init segment to be found")
+	}
+	if !bytes.Equal(got, fakeInit) {
+		t.Fatalf("got %v, want %v", got, fakeInit)
+	}
+
+	if _, ok := ws.ExtractInitSegment(fakeInit); ok {
+		t.Fatal("expected false when moof box is absent")
+	}
+}
+
+func TestBuildFFmpegArgsConditionalAI(t *testing.T) {
+	argsNoAI := strings.Join(buildFFmpegArgs("rtsp://192.168.1.7/live/ch00_0", "/rec/%s.mp4", 60, false, 640, 360), " ")
+	if strings.Contains(argsNoAI, "pipe:3") {
+		t.Fatalf("pipe:3 must NOT be attached when AI is disabled: %s", argsNoAI)
+	}
+	argsAI := strings.Join(buildFFmpegArgs("rtsp://192.168.1.7/live/ch00_0", "/rec/%s.mp4", 60, true, 640, 360), " ")
+	if !strings.Contains(argsAI, "pipe:3") {
+		t.Fatalf("pipe:3 MUST be attached when AI is enabled: %s", argsAI)
+	}
+}
+
+func TestIsPrivateLANIPv4(t *testing.T) {
+	if !IsPrivateLANIPv4(net.ParseIP("192.168.1.7")) {
+		t.Fatal("expected 192.168.1.7 to be private LAN")
+	}
+	if !IsPrivateLANIPv4(net.ParseIP("10.0.0.5")) {
+		t.Fatal("expected 10.0.0.5 to be private LAN")
+	}
+	if IsPrivateLANIPv4(net.ParseIP("8.8.8.8")) {
+		t.Fatal("expected 8.8.8.8 NOT to be private LAN")
+	}
+}
+

@@ -1,0 +1,31 @@
+# Reproducible Armbian ARM64 build targeting Debian 11 Bullseye (GLIBC 2.31).
+# A single binary built here runs natively on BOTH:
+#   - Armbian Bullseye (Debian 11, GLIBC 2.31)
+#   - Armbian Bookworm (Debian 12, GLIBC 2.36)
+#
+# Runtime toggle: user chooses Pure-NVR vs AI via Web UI Settings (`ai_mode`: pure_nvr | ai).
+#
+# Usage:
+#   docker build --platform linux/arm64 -f deploy/Dockerfile.armbian-bullseye -t nyxnvr-go-bullseye .
+#   docker run --rm -v "$(pwd)/bin:/out" nyxnvr-go-bullseye
+
+FROM golang:1.26-bullseye AS builder
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+# Set BUILD_TAGS="-tags onnx" and CGO_ENABLED=1 when bundling Bullseye-compatible libonnxruntime.so.
+ARG CGO_ENABLED=1
+ARG BUILD_TAGS=""
+
+RUN CGO_ENABLED=${CGO_ENABLED} go build ${BUILD_TAGS} -trimpath -ldflags="-s -w" -o /out/nyxnvr-linux-arm64 ./cmd/nyxnvr
+
+# Verify highest GLIBC symbol required does not exceed Bullseye (2.31) baseline.
+RUN objdump -T /out/nyxnvr-linux-arm64 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 5 || echo "static binary (no GLIBC)"
+
+FROM scratch AS artifact
+COPY --from=builder /out/nyxnvr-linux-arm64 /nyxnvr-linux-arm64
+

@@ -1,0 +1,616 @@
+/*
+ * @file server.go
+ * @description HTTP server Go stdlib (Go 1.22+ ServeMux) dengan paritas REST API Phase 1 (cameras, settings, recordings, events, models, health, SPA fallback).
+ * @functions NewServer, Deps
+ * @dependencies encoding/json, errors, fmt, net/http, os, path/filepath, runtime, strconv, strings, internal/ai, internal/config, internal/core, internal/db
+ */
+
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jnckcode/nyxnvr/apps/go-nvr/internal/ai"
+	"github.com/jnckcode/nyxnvr/apps/go-nvr/internal/config"
+	"github.com/jnckcode/nyxnvr/apps/go-nvr/internal/core"
+	"github.com/jnckcode/nyxnvr/apps/go-nvr/internal/db"
+	"github.com/jnckcode/nyxnvr/apps/go-nvr/internal/ws"
+)
+
+// Deps bundles repositories and services required by Phase 1-3 HTTP/WebSocket handlers.
+type Deps struct {
+	Config     config.Config
+	Cameras    *db.CameraRepo
+	Recordings *db.RecordingRepo
+	Events     *db.EventRepo
+	Settings   *core.SettingsService
+	Streams    *core.StreamManager
+	Retention  *core.RetentionWorker
+	Hub        *ws.Hub
+	AI         *ai.Engine
+}
+
+// NewServer constructs the HTTP server with full Phase 1 REST parity and shared SPA serving.
+func NewServer(d Deps) *http.Server {
+	mux := http.NewServeMux()
+	cfg := d.Config
+
+	// --- System & Health ---
+	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		aiMode := "pure_nvr"
+		if d.Settings != nil {
+			if v, err := d.Settings.Get(r.Context(), "ai_mode"); err == nil && v != "" {
+				aiMode = v
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":         "ok",
+			"app":            cfg.AppName,
+			"version":        cfg.AppVersion,
+			"go_version":     runtime.Version(),
+			"arch":           runtime.GOARCH,
+			"os":             runtime.GOOS,
+			"ai_mode":        aiMode,
+			"alloc_mb":       float64(m.Alloc) / (1024 * 1024),
+			"goroutines":     runtime.NumGoroutine(),
+			"db_path":        cfg.DBPath,
+			"models_dir":     cfg.ModelsDir,
+			"recording_path": cfg.RecordingPath,
+		})
+	})
+
+	mux.HandleFunc("GET /api/v1/system/metrics", func(w http.ResponseWriter, r *http.Request) {
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success": true,
+			"metrics": map[string]any{
+				"memory": map[string]any{
+					"rss_mb":   float64(m.Sys) / (1024 * 1024),
+					"alloc_mb": float64(m.Alloc) / (1024 * 1024),
+				},
+				"goroutines": runtime.NumGoroutine(),
+				"go_version": runtime.Version(),
+			},
+		})
+	})
+
+	mux.HandleFunc("GET /api/v1/system/governor", func(w http.ResponseWriter, r *http.Request) {
+		if d.AI == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"success": true,
+				"status":  map[string]any{"mode": "pure_nvr", "modelLoaded": false},
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success": true,
+			"status":  d.AI.Status(),
+		})
+	})
+
+	// --- Models Inventory (supports both /api/v1/models and /api/v1/system/models) ---
+	handleListModels := func(w http.ResponseWriter, r *http.Request) {
+		models, err := ai.ScanModelsDir(cfg.ModelsDir)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"success":    true,
+				"models_dir": cfg.ModelsDir,
+				"supported":  []string{"yolov8n (FP32/INT8)", "yolo26n (FP32/INT8)"},
+				"models":     []any{},
+				"warning":    err.Error(),
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success":    true,
+			"models_dir": cfg.ModelsDir,
+			"supported":  []string{"yolov8n (FP32/INT8)", "yolo26n (FP32/INT8)"},
+			"models":     models,
+		})
+	}
+	mux.HandleFunc("GET /api/v1/system/models", handleListModels)
+	mux.HandleFunc("GET /api/v1/models", handleListModels)
+
+	mux.HandleFunc("POST /api/v1/models/select", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ModelPath string `json:"modelPath"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.ModelPath) == "" {
+			writeError(w, http.StatusBadRequest, "modelPath is required")
+			return
+		}
+		updated, err := d.Settings.Update(r.Context(), map[string]string{
+			"ai_model_path": body.ModelPath,
+		})
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success":  true,
+			"message":  "AI model path updated",
+			"settings": updated,
+		})
+	})
+
+	mux.HandleFunc("POST /api/v1/models/upload", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(64 << 20); err != nil {
+			writeError(w, http.StatusBadRequest, "failed to parse multipart upload")
+			return
+		}
+		file, header, err := r.FormFile("model")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "form field 'model' is required")
+			return
+		}
+		defer file.Close()
+
+		name := filepath.Base(header.Filename)
+		if !strings.HasSuffix(strings.ToLower(name), ".onnx") {
+			writeError(w, http.StatusBadRequest, "only .onnx model files are allowed")
+			return
+		}
+		if err := os.MkdirAll(cfg.ModelsDir, 0o755); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		dstPath := filepath.Join(cfg.ModelsDir, name)
+		dst, err := os.Create(dstPath)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		written, copyErr := io.Copy(dst, file)
+		_ = dst.Close()
+		if copyErr != nil {
+			_ = os.Remove(dstPath)
+			writeError(w, http.StatusInternalServerError, copyErr.Error())
+			return
+		}
+
+		// Persist & trigger hot-reload via SettingsService subscriber.
+		updated, err := d.Settings.Update(r.Context(), map[string]string{
+			"ai_model_path": dstPath,
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		profile := ai.InferModelProfile(dstPath, written)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success":  true,
+			"message":  "Model uploaded and hot-reloaded",
+			"model":    profile,
+			"settings": updated,
+		})
+	})
+
+	// --- Camera Auto-Discovery (LAN-only RTSP 554/8554) ---
+	mux.HandleFunc("GET /api/v1/cameras/discover", func(w http.ResponseWriter, r *http.Request) {
+		ms, _ := strconv.Atoi(r.URL.Query().Get("timeout"))
+		if ms <= 0 || ms > 15000 {
+			ms = 3500
+		}
+		devices := core.DiscoverCameras(r.Context(), time.Duration(ms)*time.Millisecond)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success": true,
+			"count":   len(devices),
+			"devices": devices,
+		})
+	})
+
+	// --- Cameras CRUD ---
+	mux.HandleFunc("GET /api/v1/cameras", func(w http.ResponseWriter, r *http.Request) {
+		cams, err := d.Cameras.List(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		enriched := make([]map[string]any, 0, len(cams))
+		for _, cam := range cams {
+			st := "stopped"
+			if d.Streams != nil {
+				st = d.Streams.StatusOf(cam.ID)
+			}
+			enriched = append(enriched, map[string]any{
+				"id":          cam.ID,
+				"name":        cam.Name,
+				"rtsp_url":    cam.RTSPURL,
+				"enabled":     cam.Enabled,
+				"ai_enabled":  cam.AIEnabled,
+				"roi_config":  cam.ROIConfig,
+				"created_at":  cam.CreatedAt,
+				"streamState": st,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success": true,
+			"count":   len(enriched),
+			"cameras": enriched,
+		})
+	})
+
+	mux.HandleFunc("GET /api/v1/cameras/{id}", func(w http.ResponseWriter, r *http.Request) {
+		cam, err := d.Cameras.GetByID(r.Context(), r.PathValue("id"))
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "Camera not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		st := "stopped"
+		if d.Streams != nil {
+			st = d.Streams.StatusOf(cam.ID)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success": true,
+			"camera": map[string]any{
+				"id":          cam.ID,
+				"name":        cam.Name,
+				"rtsp_url":    cam.RTSPURL,
+				"enabled":     cam.Enabled,
+				"ai_enabled":  cam.AIEnabled,
+				"roi_config":  cam.ROIConfig,
+				"created_at":  cam.CreatedAt,
+				"streamState": st,
+			},
+		})
+	})
+
+	mux.HandleFunc("POST /api/v1/cameras", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Name      string `json:"name"`
+			RTSPURL   string `json:"rtsp_url"`
+			Enabled   *bool  `json:"enabled"`
+			AIEnabled *bool  `json:"ai_enabled"`
+			ROIConfig string `json:"roi_config"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+		if strings.TrimSpace(body.Name) == "" || strings.TrimSpace(body.RTSPURL) == "" {
+			writeError(w, http.StatusBadRequest, "Camera name and RTSP URL are required")
+			return
+		}
+		enabled := true
+		if body.Enabled != nil {
+			enabled = *body.Enabled
+		}
+		aiEnabled := false
+		if body.AIEnabled != nil {
+			aiEnabled = *body.AIEnabled
+		}
+		cam, err := d.Cameras.Create(r.Context(), strings.TrimSpace(body.Name), strings.TrimSpace(body.RTSPURL), enabled, aiEnabled, body.ROIConfig)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if d.Streams != nil && cam.Enabled {
+			d.Streams.StartCamera(*cam)
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"success": true, "camera": cam})
+	})
+
+	mux.HandleFunc("PUT /api/v1/cameras/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var in db.CameraInput
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+		cam, err := d.Cameras.Update(r.Context(), r.PathValue("id"), in)
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "Camera not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if d.Streams != nil {
+			if cam.Enabled {
+				d.Streams.RestartCamera(*cam)
+			} else {
+				d.Streams.StopCamera(cam.ID)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"success": true, "camera": cam})
+	})
+
+	mux.HandleFunc("PATCH /api/v1/cameras/{id}/toggle", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+		cam, err := d.Cameras.ToggleEnabled(r.Context(), r.PathValue("id"), body.Enabled)
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "Camera not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if d.Streams != nil {
+			if cam.Enabled {
+				d.Streams.StartCamera(*cam)
+			} else {
+				d.Streams.StopCamera(cam.ID)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"success": true, "camera": cam})
+	})
+
+	mux.HandleFunc("PATCH /api/v1/cameras/{id}/toggle-ai", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			AIEnabled bool `json:"ai_enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+		cam, err := d.Cameras.ToggleAI(r.Context(), r.PathValue("id"), body.AIEnabled)
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "Camera not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if d.Streams != nil {
+			d.Streams.UpdateCameraConfig(*cam)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"success": true, "camera": cam})
+	})
+
+	mux.HandleFunc("PUT /api/v1/cameras/{id}/roi", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ROIConfig json.RawMessage `json:"roi_config"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+		roiStr := strings.TrimSpace(string(body.ROIConfig))
+		if roiStr == "null" {
+			roiStr = ""
+		}
+		cam, err := d.Cameras.UpdateROI(r.Context(), r.PathValue("id"), roiStr)
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "Camera not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if d.Streams != nil {
+			d.Streams.UpdateCameraConfig(*cam)
+		}
+		if d.AI != nil {
+			d.AI.SetCameraROI(cam.ID, cam.ROIConfig)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"success": true, "camera": cam})
+	})
+
+	mux.HandleFunc("DELETE /api/v1/cameras/{id}", func(w http.ResponseWriter, r *http.Request) {
+		camID := r.PathValue("id")
+		err := d.Cameras.Delete(r.Context(), camID)
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "Camera not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if d.Streams != nil {
+			d.Streams.StopCamera(camID)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"success": true, "message": "Camera deleted"})
+	})
+
+	// --- Settings ---
+	mux.HandleFunc("GET /api/v1/settings", func(w http.ResponseWriter, r *http.Request) {
+		settings, err := d.Settings.GetAll(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success":  true,
+			"settings": settings,
+		})
+	})
+
+	mux.HandleFunc("PUT /api/v1/settings", func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+		updates := make(map[string]string, len(raw))
+		for k, v := range raw {
+			if v == nil {
+				continue
+			}
+			updates[k] = fmt.Sprint(v)
+		}
+		updated, err := d.Settings.Update(r.Context(), updates)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success":  true,
+			"message":  "Settings updated successfully",
+			"settings": updated,
+		})
+	})
+
+	// --- Recordings & Events ---
+	mux.HandleFunc("GET /api/v1/recordings", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		offset, _ := strconv.Atoi(q.Get("offset"))
+		recs, err := d.Recordings.List(r.Context(), db.RecordingFilter{
+			CameraID:  q.Get("cameraId"),
+			StartDate: q.Get("startDate"),
+			EndDate:   q.Get("endDate"),
+			Limit:     limit,
+			Offset:    offset,
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success":    true,
+			"count":      len(recs),
+			"recordings": recs,
+		})
+	})
+
+	mux.HandleFunc("GET /api/v1/events", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		offset, _ := strconv.Atoi(q.Get("offset"))
+		minConf, _ := strconv.ParseFloat(q.Get("minConfidence"), 64)
+		evts, err := d.Events.List(r.Context(), db.EventFilter{
+			CameraID:      q.Get("cameraId"),
+			Label:         q.Get("label"),
+			MinConfidence: minConf,
+			StartDate:     q.Get("startDate"),
+			EndDate:       q.Get("endDate"),
+			Limit:         limit,
+			Offset:        offset,
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success": true,
+			"count":   len(evts),
+			"events":  evts,
+		})
+	})
+
+	mux.HandleFunc("GET /api/v1/recordings/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
+		rec, err := d.Recordings.GetByID(r.Context(), r.PathValue("id"))
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "Recording not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if _, err := os.Stat(rec.FilePath); err != nil {
+			writeError(w, http.StatusNotFound, "Recording file missing on disk")
+			return
+		}
+		w.Header().Set("Content-Type", "video/mp4")
+		http.ServeFile(w, r, rec.FilePath)
+	})
+
+	mux.HandleFunc("GET /api/v1/events/{id}/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		ev, err := d.Events.GetByID(r.Context(), r.PathValue("id"))
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "Event not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if _, err := os.Stat(ev.SnapshotPath); err != nil {
+			writeError(w, http.StatusNotFound, "Snapshot file missing on disk")
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		http.ServeFile(w, r, ev.SnapshotPath)
+	})
+
+	// --- Storage Retention & WebSockets ---
+	if d.Retention != nil {
+		mux.HandleFunc("GET /api/v1/storage/retention-status", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"success": true,
+				"status":  d.Retention.Status(r.Context()),
+			})
+		})
+		mux.HandleFunc("POST /api/v1/storage/purge", func(w http.ResponseWriter, r *http.Request) {
+			res, err := d.Retention.ExecuteCycle(r.Context(), true)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"success": true,
+				"message": fmt.Sprintf("Auto-purge complete: %d recording(s) and %d snapshot(s) purged (%s freed).",
+					res.PurgedRecordings, res.PurgedSnapshots, res.FreedHuman),
+				"result": res,
+			})
+		})
+	}
+
+	if d.Hub != nil {
+		mux.HandleFunc("GET /ws/live/{cameraId}", d.Hub.HandleLive)
+		mux.HandleFunc("GET /ws/events", d.Hub.HandleEvents)
+	}
+
+	// --- Shared Frontend UI (src/public/) ---
+	if info, err := os.Stat(cfg.StaticDir); err == nil && info.IsDir() {
+		fs := http.FileServer(http.Dir(cfg.StaticDir))
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/ws/") {
+				writeError(w, http.StatusNotFound, "endpoint not found")
+				return
+			}
+			reqPath := filepath.Join(cfg.StaticDir, filepath.Clean(r.URL.Path))
+			if st, err := os.Stat(reqPath); err == nil && !st.IsDir() {
+				fs.ServeHTTP(w, r)
+				return
+			}
+			http.ServeFile(w, r, filepath.Join(cfg.StaticDir, "index.html"))
+		})
+	}
+
+	return &http.Server{
+		Addr:    fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
+		Handler: mux,
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{
+		"success": false,
+		"error":   msg,
+	})
+}
