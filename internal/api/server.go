@@ -198,19 +198,29 @@ func NewServer(d Deps) *http.Server {
 		})
 	})
 
-	// --- Camera Auto-Discovery (LAN-only RTSP 554/8554) ---
-	mux.HandleFunc("GET /api/v1/cameras/discover", func(w http.ResponseWriter, r *http.Request) {
+	// --- Camera Auto-Discovery (ONVIF WS-Discovery UDP 3702 + LAN-only RTSP 554/8554) ---
+	handleDiscover := func(w http.ResponseWriter, r *http.Request) {
 		ms, _ := strconv.Atoi(r.URL.Query().Get("timeout"))
+		if ms <= 0 && r.Method == http.MethodPost {
+			var body struct {
+				Timeout int `json:"timeout"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			ms = body.Timeout
+		}
 		if ms <= 0 || ms > 15000 {
 			ms = 3500
 		}
-		devices := core.DiscoverCameras(r.Context(), time.Duration(ms)*time.Millisecond)
+		result := core.DiscoverWithMeta(r.Context(), time.Duration(ms)*time.Millisecond)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"success": true,
-			"count":   len(devices),
-			"devices": devices,
+			"success":        true,
+			"scanDurationMs": result.ScanDurationMs,
+			"devicesFound":   result.DevicesFound,
+			"cameras":        result.Cameras,
 		})
-	})
+	}
+	mux.HandleFunc("GET /api/v1/cameras/discover", handleDiscover)
+	mux.HandleFunc("POST /api/v1/cameras/discover", handleDiscover)
 
 	// --- Cameras CRUD ---
 	mux.HandleFunc("GET /api/v1/cameras", func(w http.ResponseWriter, r *http.Request) {

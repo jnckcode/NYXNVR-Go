@@ -75,3 +75,46 @@ func TestIsPrivateLANIPv4(t *testing.T) {
 	}
 }
 
+func TestParseONVIFResponse(t *testing.T) {
+	sample := `<?xml version="1.0" encoding="UTF-8"?>
+<env:Envelope xmlns:env="http://www.w3.org/2003/05/soap-envelope" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery">
+  <env:Body>
+    <d:ProbeMatches>
+      <d:ProbeMatch>
+        <d:Scopes>onvif://www.onvif.org/name/V380%20Pro%20Cam onvif://www.onvif.org/hardware/S1</d:Scopes>
+        <d:XAddrs>http://192.168.1.7:8899/onvif/device_service</d:XAddrs>
+      </d:ProbeMatch>
+    </d:ProbeMatches>
+  </env:Body>
+</env:Envelope>`
+
+	dev, ok := parseONVIFResponse(sample, "192.168.1.7")
+	if !ok {
+		t.Fatal("expected valid ONVIF ProbeMatch to parse")
+	}
+	if dev.Protocol != "ONVIF" || dev.IP != "192.168.1.7" || dev.Name != "V380 Pro Cam" {
+		t.Fatalf("unexpected parsed device: %+v", dev)
+	}
+	if dev.XAddr != "http://192.168.1.7:8899/onvif/device_service" {
+		t.Fatalf("unexpected xaddr: %q", dev.XAddr)
+	}
+
+	// Self-echoed Probe request must be ignored.
+	echo := `<e:Envelope><e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>`
+	if _, ok := parseONVIFResponse(echo, "192.168.1.10"); ok {
+		t.Fatal("echoed Probe request must be ignored")
+	}
+}
+
+func TestIsVirtualInterface(t *testing.T) {
+	if !isVirtualInterface("vEthernet (WSL)") {
+		t.Fatal("expected vEthernet (WSL) to be filtered as virtual")
+	}
+	if !isVirtualInterface("Tailscale") {
+		t.Fatal("expected Tailscale to be filtered as virtual")
+	}
+	if isVirtualInterface("Wi-Fi") || isVirtualInterface("eth0") {
+		t.Fatal("physical LAN adapters must not be filtered")
+	}
+}
+

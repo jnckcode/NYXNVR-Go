@@ -75,7 +75,15 @@ apps/go-nvr/
 powershell -ExecutionPolicy Bypass -File apps/go-nvr/build-win.ps1
 ```
 
-### Linux / Armbian (ARM64)
+### Linux / Armbian (1 Script: Install, Update & Uninstall)
+```bash
+tar -xzf nyxnvr-v2.0.x-linux-arm64.tar.gz
+chmod +x deploy.sh nyxnvr-linux-arm64
+sudo ./deploy.sh install    # atau jalankan tanpa argumen untuk menu interaktif
+```
+Setelah terpasang, kelola service dengan `nyxnvr status | logs | restart | stop | update | uninstall`.
+
+### Linux / Armbian (Build ARM64 dari Source)
 ```bash
 ./apps/go-nvr/build-armbian.sh static   # Pure-NVR static ARM64 (zero GLIBC)
 ./apps/go-nvr/build-armbian.sh ai       # Bullseye CGO container (GLIBC <= 2.31)

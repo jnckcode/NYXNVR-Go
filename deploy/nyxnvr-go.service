@@ -1,8 +1,5 @@
 # NYX NVR v2.0 (Go Backend) — systemd unit for Armbian (STB HG680-P / B860H)
-# Install:
-#   sudo cp apps/go-nvr/deploy/nyxnvr-go.service /etc/systemd/system/
-#   sudo systemctl daemon-reload
-#   sudo systemctl enable --now nyxnvr-go
+# Direkomendasikan pasang otomatis lewat: sudo ./deploy.sh install
 
 [Unit]
 Description=NYX NVR v2.0 (Go Lightweight Network Video Recorder)
@@ -11,23 +8,27 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/NYXNVR
-ExecStart=/opt/NYXNVR/apps/go-nvr/bin/nyxnvr-linux-arm64
+WorkingDirectory=/opt/nyxnvr
+ExecStart=/opt/nyxnvr/nyxnvr-linux-arm64
 Restart=always
 RestartSec=3
 KillSignal=SIGINT
 TimeoutStopSec=10
 
-# Optional resource guardrails for 2GB RAM STBs
+# Resource guardrails for 2GB RAM STBs
 MemoryHigh=380M
 MemoryMax=512M
 
 Environment=NYX_HOST=0.0.0.0
 Environment=NYX_PORT=3000
+Environment=NYX_DB_PATH=/opt/nyxnvr/data/nyx_nvr.db
+Environment=NYX_RECORDING_PATH=/opt/nyxnvr/storage/recordings
+Environment=NYX_SNAPSHOT_PATH=/opt/nyxnvr/storage/snapshots
+Environment=NYX_MODELS_DIR=/opt/nyxnvr/models
+Environment=NYX_STATIC_DIR=/opt/nyxnvr/src/public
 
 StandardOutput=journal
 StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
-

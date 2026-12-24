@@ -1,27 +1,44 @@
 # NYX NVR v2.0 (Go) — Deployment & Cutover Guide
 
-## 1. Kompatibilitas Armbian (Bullseye & Bookworm)
+## 1. Install / Update / Uninstall Otomatis di Linux & Armbian (1 Script)
+Setelah mengekstrak `nyxnvr-v2.0.x-linux-arm64.tar.gz`:
+```bash
+chmod +x deploy.sh nyxnvr-linux-arm64
+sudo ./deploy.sh install    # Install + cek FFmpeg + aktifkan systemd service
+sudo ./deploy.sh update     # Update binary (lokal atau auto-download GitHub Releases) + rollback otomatis
+sudo ./deploy.sh uninstall  # Hapus service (opsi simpan/hapus data)
+```
+Atau jalankan `sudo ./deploy.sh` tanpa argumen untuk membuka menu interaktif.
+
+Setelah terpasang, kelola langsung via CLI shortcut **`nyxnvr`**:
+```bash
+nyxnvr status      # Cek status service
+nyxnvr logs        # Lihat log live
+nyxnvr restart     # Restart service
+nyxnvr stop        # Hentikan service
+sudo nyxnvr update     # Update dari rilis terbaru GitHub
+sudo nyxnvr uninstall
+```
+
+## 2. Kompatibilitas Armbian (Bullseye & Bookworm)
 | Target OS | GLIBC | Status |
 |---|---|---|
-| Armbian **Bullseye** (Debian 11) | `2.31` | Didukung (baseline build) |
-| Armbian **Bookworm** (Debian 12) | `2.36` | Didukung (forward-compatible) |
+| Armbian **Bullseye** (Debian 11) | `2.31` | Didukung |
+| Armbian **Bookworm** (Debian 12) | `2.36` | Didukung |
 
 - **1 Binary Rilis per Platform:** Mode **Pure-NVR vs AI** dipilih pengguna melalui **Web UI Settings (`ai_mode`: `pure_nvr` | `ai`)**, bukan build terpisah.
-- Build rilis `CGO_ENABLED=1` **wajib** dilakukan pada baseline **Debian 11 Bullseye (`deploy/Dockerfile.armbian-bullseye`)** dan memverifikasi simbol GLIBC ≤ `2.31` menggunakan `build-armbian.sh check` atau `make verify-glibc`.
-- Saat `ai_mode = "pure_nvr"`, `libonnxruntime.so` tidak di-load (0 MB ONNX RAM). Saat `ai_mode = "ai"` tetapi file `.so` atau `.onnx` belum ada, sistem *graceful fallback* ke `pure_nvr` tanpa crash.
+- Build `CGO_ENABLED=0` bersifat *static* (zero GLIBC dependency) — jalan langsung di Bullseye & Bookworm.
+- Build rilis `CGO_ENABLED=1 -tags onnx` wajib dilakukan pada baseline **Debian 11 Bullseye (`deploy/Dockerfile.armbian-bullseye`)** agar simbol GLIBC ≤ `2.31`.
 
-## 2. Build Cepat
+## 3. Build Cepat
 - **Windows:** `powershell -ExecutionPolicy Bypass -File apps/go-nvr/build-win.ps1`
-- **Linux / Armbian (static dev):** `./apps/go-nvr/build-armbian.sh static`
+- **Linux / Armbian (static):** `./apps/go-nvr/build-armbian.sh static`
 - **Linux / Armbian (Bullseye CGO container):** `./apps/go-nvr/build-armbian.sh ai`
 - **Verifikasi simbol GLIBC:** `./apps/go-nvr/build-armbian.sh check`
 
-## 3. Cutover Checklist (Node.js v1.2.0 → Go v2.0)
+## 4. Cutover dari Node.js v1.2.0
 1. Stop service Node.js lama (`npm run service:stop` atau `systemctl stop nyxnvr`).
-2. Pastikan `data/nyx_nvr.db`, `models/`, `storage/`, dan `src/public/` ada di `/opt/NYXNVR/`.
-3. Jalankan `systemctl enable --now nyxnvr-go` menggunakan `deploy/nyxnvr-go.service`.
+2. Jalankan `sudo ./deploy.sh install` dari tarball Go v2.0.
+3. Opsional salin database & rekaman lama ke `/opt/nyxnvr/data/nyx_nvr.db` dan `/opt/nyxnvr/storage/`.
 4. Cek health: `curl http://localhost:3000/api/v1/health`.
 5. Cek katalog model: `curl http://localhost:3000/api/v1/system/models`.
-6. Verifikasi live stream MSE, rekaman segmen 60s, dan switch `ai_mode` di Web UI Settings.
-7. Catat angka RAM RSS & CPU riil STB 24 jam ke `footprint.md` sebelum menghapus/mengarsipkan `src/` legacy.
-
