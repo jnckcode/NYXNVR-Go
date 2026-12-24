@@ -573,8 +573,21 @@ func NewServer(d Deps) *http.Server {
 		})
 	})
 
-	handleRecordingStream := func(w http.ResponseWriter, r *http.Request) {
-		rec, err := d.Recordings.GetByID(r.Context(), r.PathValue("id"))
+	// Support both UI path (/api/v1/recordings/file/{id}) and API path (/api/v1/recordings/{id}/stream)
+	// via a single ServeMux pattern to avoid Go 1.22+ conflict on "/api/v1/recordings/file/stream".
+	mux.HandleFunc("GET /api/v1/recordings/{a}/{b}", func(w http.ResponseWriter, r *http.Request) {
+		a, b := r.PathValue("a"), r.PathValue("b")
+		var id string
+		switch {
+		case a == "file":
+			id = b
+		case b == "stream":
+			id = a
+		default:
+			writeError(w, http.StatusNotFound, "endpoint not found")
+			return
+		}
+		rec, err := d.Recordings.GetByID(r.Context(), id)
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "Recording not found")
 			return
@@ -590,10 +603,7 @@ func NewServer(d Deps) *http.Server {
 		w.Header().Set("Content-Type", "video/mp4")
 		w.Header().Set("Accept-Ranges", "bytes")
 		http.ServeFile(w, r, rec.FilePath)
-	}
-	// Support both UI path (/file/{id}) and API path (/{id}/stream)
-	mux.HandleFunc("GET /api/v1/recordings/file/{id}", handleRecordingStream)
-	mux.HandleFunc("GET /api/v1/recordings/{id}/stream", handleRecordingStream)
+	})
 
 	mux.HandleFunc("DELETE /api/v1/recordings/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
