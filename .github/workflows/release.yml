@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  ORT_VERSION: "1.20.1"
+  ORT_VERSION: "1.31.0"
 
 jobs:
   build-windows-amd64:
