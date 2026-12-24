@@ -78,18 +78,25 @@ jobs:
         run: |
           TAG="${{ github.ref_name }}"
           if [ -z "$TAG" ] || [ "$TAG" = "main" ]; then TAG="dev"; fi
-          docker run --rm -e ORT_VERSION="${ORT_VERSION}" -e TAG="$TAG" -v "$PWD:/src" -w /src debian:bullseye bash -euo pipefail -c '
-            apt-get update -y && apt-get install -y --no-install-recommends curl ca-certificates tar binutils build-essential
-            curl -fL "https://go.dev/dl/go1.26.0.linux-arm64.tar.gz" -o /tmp/go.tgz
+
+          # Download Go and ONNX Runtime on the fast Ubuntu host runner first (avoids archived apt curl).
+          curl -fL "https://go.dev/dl/go1.26.0.linux-arm64.tar.gz" -o /tmp/go.tgz
+          curl -fL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-aarch64-${ORT_VERSION}.tgz" -o /tmp/ort.tgz
+          mkdir -p /tmp/ort dist
+          tar -xzf /tmp/ort.tgz -C /tmp/ort
+          cp -f /tmp/ort/onnxruntime-linux-aarch64-${ORT_VERSION}/lib/libonnxruntime.so* dist/
+          ln -sf "$(basename "$(ls dist/libonnxruntime.so.* | head -n 1)")" dist/libonnxruntime.so
+
+          docker run --rm -e TAG="$TAG" -v "$PWD:/src" -v /tmp/go.tgz:/tmp/go.tgz:ro -w /src debian:bullseye bash -euo pipefail -c '
+            # Point archived Debian 11 Bullseye apt to archive.debian.org (GLIBC 2.31 baseline)
+            printf "deb http://archive.debian.org/debian bullseye main\n" > /etc/apt/sources.list
+            rm -f /etc/apt/sources.list.d/*
+            apt-get -o Acquire::Check-Valid-Until=false update -y
+            apt-get install -y --no-install-recommends ca-certificates tar binutils build-essential
+
             tar -C /usr/local -xzf /tmp/go.tgz
             export PATH="/usr/local/go/bin:$PATH"
             go version
-
-            curl -fL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-aarch64-${ORT_VERSION}.tgz" -o /tmp/ort.tgz
-            mkdir -p /tmp/ort dist
-            tar -xzf /tmp/ort.tgz -C /tmp/ort
-            cp -f /tmp/ort/onnxruntime-linux-aarch64-${ORT_VERSION}/lib/libonnxruntime.so* dist/
-            ln -sf "$(basename "$(ls dist/libonnxruntime.so.* | head -n 1)")" dist/libonnxruntime.so
 
             CGO_ENABLED=1 go vet -tags onnx ./...
             go test -v ./...
