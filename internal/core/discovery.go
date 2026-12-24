@@ -135,9 +135,9 @@ func probeONVIF(ctx context.Context, nics []lanNIC) []DiscoveredDevice {
 	}
 
 	var (
-		mu      sync.Mutex
-		seen    = make(map[string]DiscoveredDevice)
-		wg      sync.WaitGroup
+		mu   sync.Mutex
+		seen = make(map[string]DiscoveredDevice)
+		wg   sync.WaitGroup
 	)
 
 	// If no NIC list was resolved, still try wildcard UDP bind as fallback.
@@ -163,9 +163,32 @@ func probeONVIF(ctx context.Context, nics []lanNIC) []DiscoveredDevice {
 				_ = conn.SetDeadline(dl)
 			}
 
-			for _, payload := range probes {
-				_, _ = conn.WriteToUDP(payload, mcastAddr)
+			// Send initial WS-Discovery burst immediately, then retry twice to survive Wi-Fi multicast loss.
+			sendBurst := func() {
+				for _, payload := range probes {
+					_, _ = conn.WriteToUDP(payload, mcastAddr)
+				}
 			}
+			sendBurst()
+			stopRetry := make(chan struct{})
+			retryDone := make(chan struct{})
+			go func() {
+				defer close(retryDone)
+				for i := 0; i < 2; i++ {
+					select {
+					case <-ctx.Done():
+						return
+					case <-stopRetry:
+						return
+					case <-time.After(500 * time.Millisecond):
+						sendBurst()
+					}
+				}
+			}()
+			defer func() {
+				close(stopRetry)
+				<-retryDone
+			}()
 
 			buf := make([]byte, 8192)
 			for {
@@ -310,10 +333,11 @@ func scanLANRTSP(ctx context.Context, nics []lanNIC) []DiscoveredDevice {
 		seen    = make(map[string]bool)
 		results = make([]DiscoveredDevice, 0, 8)
 		wg      sync.WaitGroup
-		dialer  = net.Dialer{Timeout: 400 * time.Millisecond}
+		dialer  = net.Dialer{Timeout: 250 * time.Millisecond}
 	)
 
-	const workers = 16
+	// 48 workers * 250ms covers all 508 /24 RTSP targets (554 & 8554) in ~2.6s worst case.
+	const workers = 48
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {

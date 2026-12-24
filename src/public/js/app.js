@@ -647,6 +647,12 @@ async function deleteCamera(id) {
 // NETWORK AUTO-DISCOVERY
 // -----------------------------------------------------------------------------
 async function triggerDiscoveryScan() {
+  // Discovery panel lives inside the Cameras & Auto-Discovery tab; switch there if invoked from Live tab.
+  if (state.activeTab !== 'cameras') {
+    const navCameras = document.querySelector('[data-tab="cameras"]');
+    if (navCameras) navCameras.click();
+  }
+
   const btn = document.getElementById('btn-scan-network');
   const spinner = document.getElementById('scan-spinner');
   const panel = document.getElementById('discovery-panel');
@@ -658,7 +664,7 @@ async function triggerDiscoveryScan() {
   list.innerHTML = '<div class="text-center p-4">Scanning ONVIF multicast (UDP 3702) & RTSP subnet ports (554/8554)...</div>';
 
   try {
-    const res = await API.discoverCameras(4000);
+    const res = await API.discoverCameras(5000);
     document.getElementById('disc-count').textContent = res.devicesFound;
     list.innerHTML = '';
 
@@ -668,15 +674,24 @@ async function triggerDiscoveryScan() {
       res.cameras.forEach(cam => {
         const item = document.createElement('div');
         item.className = 'discovered-item';
-        item.innerHTML = `
-          <div>
-            <div class="discovered-info-title">${cam.name || 'IP Camera'} (${cam.protocol})</div>
-            <div class="discovered-info-url mt-1">${cam.rtspUrl}</div>
-          </div>
-          <button class="btn btn-primary btn-sm" onclick='openAddCameraModal(${JSON.stringify(cam)})'>
-            + One-Click Ingest
-          </button>
-        `;
+
+        const info = document.createElement('div');
+        const title = document.createElement('div');
+        title.className = 'discovered-info-title';
+        title.textContent = `${cam.name || 'IP Camera'} (${cam.protocol})`;
+        const urlDiv = document.createElement('div');
+        urlDiv.className = 'discovered-info-url mt-1';
+        urlDiv.textContent = cam.rtspUrl;
+        info.appendChild(title);
+        info.appendChild(urlDiv);
+
+        const addBtn = document.createElement('button');
+        addBtn.className = 'btn btn-primary btn-sm';
+        addBtn.textContent = '+ One-Click Ingest';
+        addBtn.addEventListener('click', () => openAddCameraModal(cam));
+
+        item.appendChild(info);
+        item.appendChild(addBtn);
         list.appendChild(item);
       });
     }

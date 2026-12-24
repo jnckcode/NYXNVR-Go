@@ -1,0 +1,138 @@
+name: Release All-in-One Packages (Full-AI)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  ORT_VERSION: "1.20.1"
+
+jobs:
+  build-windows-amd64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      - name: Download ONNX Runtime (win-x64)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/microsoft/onnxruntime/releases/download/v${env:ORT_VERSION}/onnxruntime-win-x64-${env:ORT_VERSION}.zip"
+          Invoke-WebRequest -Uri $url -OutFile ort.zip
+          Expand-Archive ort.zip -DestinationPath ort
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "ort\onnxruntime-win-x64-${env:ORT_VERSION}\lib\onnxruntime.dll" "dist\onnxruntime.dll" -Force
+
+      - name: Test & Build nyxnvr.exe (CGO + ONNX)
+        shell: pwsh
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          if (Test-Path "C:\msys64\mingw64\bin\gcc.exe") {
+            $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+          }
+          go vet -tags onnx ./...
+          go test -v ./...
+          go build -tags onnx -trimpath -ldflags="-s -w" -o dist\nyxnvr.exe .\cmd\nyxnvr
+
+      - name: Package Windows All-in-One Zip
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag -or $tag -eq "main") { $tag = "dev" }
+          New-Item -ItemType Directory -Force -Path dist\src\public, dist\scripts, dist\deploy, dist\models, dist\data, dist\storage\recordings, dist\storage\snapshots | Out-Null
+          Copy-Item src\public\* dist\src\public -Recurse -Force
+          Copy-Item scripts\quantize.py dist\scripts\quantize.py -Force
+          Copy-Item deploy\README.md dist\deploy\README.md -Force
+          Copy-Item README.md dist\README.md -Force
+          $zipName = "nyxnvr-$tag-windows-amd64.zip"
+          Compress-Archive -Path dist\* -DestinationPath $zipName -CompressionLevel Optimal
+          $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zipName" | Set-Content "sha256-win.txt" -Encoding ASCII
+
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-amd64
+          path: |
+            nyxnvr-*-windows-amd64.zip
+            sha256-win.txt
+
+  build-armbian-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build & Package inside Debian 11 Bullseye (GLIBC 2.31)
+        run: |
+          TAG="${{ github.ref_name }}"
+          if [ -z "$TAG" ] || [ "$TAG" = "main" ]; then TAG="dev"; fi
+          docker run --rm -e ORT_VERSION="${ORT_VERSION}" -e TAG="$TAG" -v "$PWD:/src" -w /src golang:1.26-bullseye bash -euo pipefail -c '
+            apt-get update -y && apt-get install -y --no-install-recommends curl tar binutils build-essential
+            curl -fL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-aarch64-${ORT_VERSION}.tgz" -o /tmp/ort.tgz
+            mkdir -p /tmp/ort dist
+            tar -xzf /tmp/ort.tgz -C /tmp/ort
+            cp -f /tmp/ort/onnxruntime-linux-aarch64-${ORT_VERSION}/lib/libonnxruntime.so* dist/
+            ln -sf "$(basename "$(ls dist/libonnxruntime.so.* | head -n 1)")" dist/libonnxruntime.so
+
+            CGO_ENABLED=1 go vet -tags onnx ./...
+            go test -v ./...
+            CGO_ENABLED=1 go build -tags onnx -trimpath -ldflags="-s -w" -o dist/nyxnvr-linux-arm64 ./cmd/nyxnvr
+
+            echo "=== GLIBC CHECK (must be <= 2.31 for Bullseye & Bookworm) ==="
+            objdump -T dist/nyxnvr-linux-arm64 | grep -oE "GLIBC_[0-9]+\.[0-9]+" | sort -Vu | tail -n 5 || true
+
+            mkdir -p dist/src/public dist/scripts dist/deploy dist/models dist/data dist/storage/recordings dist/storage/snapshots
+            cp -rf src/public/* dist/src/public/
+            cp -f scripts/quantize.py dist/scripts/quantize.py
+            cp -f deploy/deploy.sh dist/deploy.sh
+            chmod +x dist/deploy.sh dist/nyxnvr-linux-arm64
+            cp -f deploy/nyxnvr-go.service dist/deploy/nyxnvr-go.service
+            cp -f deploy/README.md dist/deploy/README.md
+            cp -f README.md dist/README.md
+
+            TAR="nyxnvr-${TAG}-linux-arm64.tar.gz"
+            tar -czf "$TAR" -C dist .
+            sha256sum "$TAR" > sha256-arm64.txt
+          '
+
+      - name: Upload ARM64 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64
+          path: |
+            nyxnvr-*-linux-arm64.tar.gz
+            sha256-arm64.txt
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows-amd64, build-armbian-arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS
+        run: cat sha256-win.txt sha256-arm64.txt > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            nyxnvr-*-windows-amd64.zip
+            nyxnvr-*-linux-arm64.tar.gz
+            SHA256SUMS.txt
+          generate_release_notes: true

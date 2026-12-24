@@ -64,6 +64,13 @@ sync_payload() {
   cp -f "$bin_src" "$INSTALL_DIR/nyxnvr-linux-arm64"
   chmod +x "$INSTALL_DIR/nyxnvr-linux-arm64"
 
+  # Copy bundled libonnxruntime.so* if present beside the binary (Full-AI all-in-one package)
+  for so in "$src_root"/libonnxruntime.so*; do
+    if [[ -f "$so" ]]; then
+      cp -f "$so" "$INSTALL_DIR/$(basename "$so")"
+    fi
+  done
+
   if [[ -d "$src_root/src/public" ]]; then
     cp -rf "$src_root/src/public/"* "$INSTALL_DIR/src/public/"
   fi

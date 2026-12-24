@@ -103,22 +103,55 @@ func NewServer(d Deps) *http.Server {
 
 	// --- Models Inventory (supports both /api/v1/models and /api/v1/system/models) ---
 	handleListModels := func(w http.ResponseWriter, r *http.Request) {
+		activePath := cfg.DefaultModelPath
+		if d.Settings != nil {
+			if v, err := d.Settings.Get(r.Context(), "ai_model_path"); err == nil && v != "" {
+				activePath = v
+			}
+		}
+		absActive, _ := filepath.Abs(activePath)
+
 		models, err := ai.ScanModelsDir(cfg.ModelsDir)
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{
-				"success":    true,
-				"models_dir": cfg.ModelsDir,
-				"supported":  []string{"yolov8n (FP32/INT8)", "yolo26n (FP32/INT8)"},
-				"models":     []any{},
-				"warning":    err.Error(),
+				"success":         true,
+				"models_dir":      cfg.ModelsDir,
+				"activeModelPath": activePath,
+				"supported":       []string{"yolov8n (FP32/INT8)", "yolo26n (FP32/INT8)"},
+				"models":          []any{},
+				"warning":         err.Error(),
 			})
 			return
 		}
+
+		enriched := make([]map[string]any, 0, len(models))
+		for _, m := range models {
+			absPath, _ := filepath.Abs(m.Path)
+			isActive := absPath == absActive || filepath.Clean(m.Path) == filepath.Clean(activePath) || filepath.Base(m.Path) == filepath.Base(activePath)
+			sizeMB := float64(m.SizeBytes) / (1024 * 1024)
+			precLabel := strings.ToUpper(string(m.Precision))
+			enriched = append(enriched, map[string]any{
+				"name":        m.Name,
+				"fileName":    m.Name,
+				"displayName": fmt.Sprintf("%s (%.2f MB)", m.Name, sizeMB),
+				"path":        m.Path,
+				"filePath":    m.Path,
+				"size_bytes":  m.SizeBytes,
+				"sizeBytes":   m.SizeBytes,
+				"sizeMB":      fmt.Sprintf("%.2f", sizeMB),
+				"family":      m.Family,
+				"precision":   precLabel,
+				"layout":      m.Layout,
+				"isActive":    isActive,
+			})
+		}
+
 		writeJSON(w, http.StatusOK, map[string]any{
-			"success":    true,
-			"models_dir": cfg.ModelsDir,
-			"supported":  []string{"yolov8n (FP32/INT8)", "yolo26n (FP32/INT8)"},
-			"models":     models,
+			"success":         true,
+			"models_dir":      cfg.ModelsDir,
+			"activeModelPath": activePath,
+			"supported":       []string{"yolov8n (FP32/INT8)", "yolo26n (FP32/INT8)"},
+			"models":          enriched,
 		})
 	}
 	mux.HandleFunc("GET /api/v1/system/models", handleListModels)
@@ -139,10 +172,15 @@ func NewServer(d Deps) *http.Server {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		activePath := updated["ai_model_path"]
+		if activePath == "" {
+			activePath = body.ModelPath
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"success":  true,
-			"message":  "AI model path updated",
-			"settings": updated,
+			"success":         true,
+			"message":         "AI model path updated",
+			"activeModelPath": activePath,
+			"settings":        updated,
 		})
 	})
 
@@ -191,10 +229,11 @@ func NewServer(d Deps) *http.Server {
 		}
 		profile := ai.InferModelProfile(dstPath, written)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"success":  true,
-			"message":  "Model uploaded and hot-reloaded",
-			"model":    profile,
-			"settings": updated,
+			"success":         true,
+			"message":         "Model uploaded and hot-reloaded",
+			"activeModelPath": dstPath,
+			"model":           profile,
+			"settings":        updated,
 		})
 	})
 
@@ -209,7 +248,7 @@ func NewServer(d Deps) *http.Server {
 			ms = body.Timeout
 		}
 		if ms <= 0 || ms > 15000 {
-			ms = 3500
+			ms = 5000
 		}
 		result := core.DiscoverWithMeta(r.Context(), time.Duration(ms)*time.Millisecond)
 		writeJSON(w, http.StatusOK, map[string]any{
