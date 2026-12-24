@@ -10,6 +10,7 @@ package ai
 import (
 	"context"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -188,8 +189,30 @@ func (e *Engine) ReloadModel(modelPath string) {
 	if oldPtr != nil && *oldPtr != nil {
 		_ = (*oldPtr).Close()
 	}
+
+	// Match LetterboxBuffer dimensions to fixed-input models (e.g., 416x256, 320x320, 640x640).
+	targetW, targetH := inferInputDims(modelPath)
+	e.mu.Lock()
+	if e.letterbox.TargetW != targetW || e.letterbox.TargetH != targetH {
+		e.letterbox = NewLetterboxBuffer(targetW, targetH)
+	}
+	e.mu.Unlock()
+
 	e.setFallback("")
-	log.Printf("[AIEngine] Hot-loaded model: %s (%s / %s)", next.Profile().Name, next.Profile().Family, next.Profile().Precision)
+	log.Printf("[AIEngine] Hot-loaded model: %s (%s / %s, input=%dx%d)",
+		next.Profile().Name, next.Profile().Family, next.Profile().Precision, targetW, targetH)
+}
+
+func inferInputDims(modelPath string) (int, int) {
+	lower := strings.ToLower(modelPath)
+	switch {
+	case strings.Contains(lower, "416x256"), strings.Contains(lower, "416_256"):
+		return 416, 256
+	case strings.Contains(lower, "320"):
+		return 320, 320
+	default:
+		return 640, 640
+	}
 }
 
 // SubmitFrame feeds a Stage 1 RGB24 frame. It immediately returns when in pure_nvr mode or when Stage 2 is busy.

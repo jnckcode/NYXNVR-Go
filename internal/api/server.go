@@ -350,6 +350,9 @@ func NewServer(d Deps) *http.Server {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		if d.Settings != nil && cam.Enabled && cam.AIEnabled {
+			_, _ = d.Settings.Update(r.Context(), map[string]string{"ai_mode": "ai"})
+		}
 		if d.Streams != nil && cam.Enabled {
 			d.Streams.StartCamera(*cam)
 		}
@@ -424,6 +427,10 @@ func NewServer(d Deps) *http.Server {
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
+		}
+		if d.Settings != nil && cam.AIEnabled {
+			// Auto-activate AI mode whenever user enables AI on a camera so zero hidden toggle blocks detection.
+			_, _ = d.Settings.Update(r.Context(), map[string]string{"ai_mode": "ai"})
 		}
 		if d.Streams != nil {
 			d.Streams.UpdateCameraConfig(*cam)
@@ -535,6 +542,7 @@ func NewServer(d Deps) *http.Server {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"success":    true,
 			"count":      len(recs),
+			"total":      len(recs),
 			"recordings": recs,
 		})
 	})
@@ -560,11 +568,12 @@ func NewServer(d Deps) *http.Server {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"success": true,
 			"count":   len(evts),
+			"total":   len(evts),
 			"events":  evts,
 		})
 	})
 
-	mux.HandleFunc("GET /api/v1/recordings/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
+	handleRecordingStream := func(w http.ResponseWriter, r *http.Request) {
 		rec, err := d.Recordings.GetByID(r.Context(), r.PathValue("id"))
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "Recording not found")
@@ -579,7 +588,30 @@ func NewServer(d Deps) *http.Server {
 			return
 		}
 		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Accept-Ranges", "bytes")
 		http.ServeFile(w, r, rec.FilePath)
+	}
+	// Support both UI path (/file/{id}) and API path (/{id}/stream)
+	mux.HandleFunc("GET /api/v1/recordings/file/{id}", handleRecordingStream)
+	mux.HandleFunc("GET /api/v1/recordings/{id}/stream", handleRecordingStream)
+
+	mux.HandleFunc("DELETE /api/v1/recordings/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		rec, err := d.Recordings.GetByID(r.Context(), id)
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "Recording not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_ = os.Remove(rec.FilePath)
+		if err := d.Recordings.DeleteByID(r.Context(), id); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"success": true, "message": "Recording deleted"})
 	})
 
 	mux.HandleFunc("GET /api/v1/events/{id}/snapshot", func(w http.ResponseWriter, r *http.Request) {

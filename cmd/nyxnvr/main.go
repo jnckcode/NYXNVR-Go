@@ -57,15 +57,49 @@ func main() {
 
 	hub := ws.NewHub()
 
+	// Auto-enable AI mode on startup if any enabled camera already has ai_enabled=true.
+	if cams, err := cameraRepo.List(appCtx); err == nil {
+		for _, c := range cams {
+			if c.Enabled && c.AIEnabled {
+				_, _ = settingsSvc.Update(appCtx, map[string]string{"ai_mode": "ai"})
+				break
+			}
+		}
+	}
+
 	aiCfg := loadEngineConfig(appCtx, settingsSvc, cfg)
 	aiEngine := ai.NewEngine(aiCfg, nil, func(cameraID string, dets []types.Detection, layout types.OutputLayout, latency time.Duration) {
+		// Map to exact JSON format expected by drawDetectionOverlay() in src/public/js/app.js
+		boxes := make([]map[string]any, 0, len(dets))
+		best := dets[0]
+		for _, d := range dets {
+			if d.Confidence > best.Confidence {
+				best = d
+			}
+			boxes = append(boxes, map[string]any{
+				"x":          d.X,
+				"y":          d.Y,
+				"width":      d.W,
+				"height":     d.H,
+				"label":      d.Label,
+				"confidence": d.Confidence,
+				"class_id":   d.ClassID,
+			})
+		}
+
+		// Broadcast overlay boxes immediately for smooth real-time bounding boxes.
 		hub.BroadcastEvent(map[string]any{
-			"type":       "detections",
-			"cameraId":   cameraID,
-			"layout":     layout,
-			"latencyMs":  float64(latency.Microseconds()) / 1000.0,
-			"detections": dets,
-			"timestamp":  time.Now().UTC().Format(time.RFC3339),
+			"type":      "DETECTION_EVENT",
+			"cameraId":  cameraID,
+			"layout":    layout,
+			"latencyMs": float64(latency.Microseconds()) / 1000.0,
+			"boxes":     boxes,
+			"event": map[string]any{
+				"camera_id":  cameraID,
+				"label":      best.Label,
+				"confidence": best.Confidence,
+				"timestamp":  time.Now().UTC().Format(time.RFC3339),
+			},
 		})
 	})
 	aiEngine.Start(appCtx)
@@ -88,7 +122,9 @@ func main() {
 				if _, ok := changed["ai_mode"]; ok ||
 					changed["ai_model_path"] != "" ||
 					changed["ai_confidence_thresh"] != "" ||
-					changed["ai_iou_thresh"] != "" {
+					changed["ai_confidence_threshold"] != "" ||
+					changed["ai_iou_thresh"] != "" ||
+					changed["ai_iou_threshold"] != "" {
 					aiEngine.Configure(loadEngineConfig(appCtx, settingsSvc, cfg))
 				}
 			}
@@ -162,15 +198,21 @@ func loadEngineConfig(ctx context.Context, s *core.SettingsService, cfg config.C
 		modelPath = cfg.DefaultModelPath
 	}
 	conf := cfg.DefaultConfThresh
-	if v, err := s.Get(ctx, "ai_confidence_thresh"); err == nil {
-		if f, err := strconv.ParseFloat(v, 32); err == nil && f > 0 && f < 1 {
-			conf = float32(f)
+	for _, key := range []string{"ai_confidence_threshold", "ai_confidence_thresh"} {
+		if v, err := s.Get(ctx, key); err == nil && v != "" {
+			if f, err := strconv.ParseFloat(v, 32); err == nil && f > 0 && f < 1 {
+				conf = float32(f)
+				break
+			}
 		}
 	}
 	iou := cfg.DefaultIoUThresh
-	if v, err := s.Get(ctx, "ai_iou_thresh"); err == nil {
-		if f, err := strconv.ParseFloat(v, 32); err == nil && f > 0 && f < 1 {
-			iou = float32(f)
+	for _, key := range []string{"ai_iou_threshold", "ai_iou_thresh"} {
+		if v, err := s.Get(ctx, key); err == nil && v != "" {
+			if f, err := strconv.ParseFloat(v, 32); err == nil && f > 0 && f < 1 {
+				iou = float32(f)
+				break
+			}
 		}
 	}
 	return ai.EngineConfig{

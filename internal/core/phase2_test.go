@@ -53,11 +53,11 @@ func TestExtractInitSegment(t *testing.T) {
 }
 
 func TestBuildFFmpegArgsConditionalAI(t *testing.T) {
-	argsNoAI := strings.Join(buildFFmpegArgs("rtsp://192.168.1.7/live/ch00_0", "/rec/%s.mp4", 60, false, 640, 360), " ")
+	argsNoAI := strings.Join(buildFFmpegArgs("rtsp://192.168.1.7/live/ch00_0", "/rec/%s.mp4", 60, false, "", 640, 360), " ")
 	if strings.Contains(argsNoAI, "pipe:3") {
 		t.Fatalf("pipe:3 must NOT be attached when AI is disabled: %s", argsNoAI)
 	}
-	argsAI := strings.Join(buildFFmpegArgs("rtsp://192.168.1.7/live/ch00_0", "/rec/%s.mp4", 60, true, 640, 360), " ")
+	argsAI := strings.Join(buildFFmpegArgs("rtsp://192.168.1.7/live/ch00_0", "/rec/%s.mp4", 60, true, "pipe:3", 640, 360), " ")
 	if !strings.Contains(argsAI, "pipe:3") {
 		t.Fatalf("pipe:3 MUST be attached when AI is enabled: %s", argsAI)
 	}

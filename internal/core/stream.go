@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -243,11 +244,33 @@ func (m *StreamManager) runFFmpegOnce(ctx context.Context, ms *managedStream, ca
 	if v, err := m.settings.Get(ctx, "ai_mode"); err == nil && v != "" {
 		aiMode = v
 	}
-	enableMotionPipe := aiMode == "ai" && cam.AIEnabled && runtime.GOOS != "windows"
+	enableMotionPipe := aiMode == "ai" && cam.AIEnabled
 
 	segPattern := filepath.ToSlash(filepath.Join(recDir, "%Y-%m-%d_%H-%M-%S.mp4"))
-	args := buildFFmpegArgs(cam.RTSPURL, segPattern, m.cfg.SegmentDurationSec, enableMotionPipe, m.cfg.Stage1Width, m.cfg.Stage1Height)
 
+	// On Unix/Linux use zero-overhead fd 3 (pipe:3). On Windows (no ExtraFiles fd 3), use a local TCP loopback stream.
+	var (
+		motionPipeR  io.ReadCloser
+		motionTarget string
+		tcpListener  net.Listener
+	)
+	if enableMotionPipe {
+		if runtime.GOOS == "windows" {
+			ln, lnErr := net.Listen("tcp", "127.0.0.1:0")
+			if lnErr == nil {
+				tcpListener = ln
+				motionTarget = "tcp://" + ln.Addr().String()
+				defer func() { _ = ln.Close() }()
+			} else {
+				log.Printf("[StreamManager] Failed to open loopback motion pipe [%s]: %v", cam.Name, lnErr)
+				enableMotionPipe = false
+			}
+		} else {
+			motionTarget = "pipe:3"
+		}
+	}
+
+	args := buildFFmpegArgs(cam.RTSPURL, segPattern, m.cfg.SegmentDurationSec, enableMotionPipe, motionTarget, m.cfg.Stage1Width, m.cfg.Stage1Height)
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 
 	stdout, err := cmd.StdoutPipe()
@@ -259,13 +282,11 @@ func (m *StreamManager) runFFmpegOnce(ctx context.Context, ms *managedStream, ca
 		return err
 	}
 
-	var motionPipeR *os.File
-	if enableMotionPipe {
-		r, w, pipeErr := os.Pipe()
-		if pipeErr == nil {
-			motionPipeR = r
-			cmd.ExtraFiles = []*os.File{w}
-			defer func() { _ = w.Close() }()
+	if enableMotionPipe && runtime.GOOS != "windows" && motionTarget == "pipe:3" {
+		if pr, pw, pipeErr := os.Pipe(); pipeErr == nil {
+			motionPipeR = pr
+			cmd.ExtraFiles = []*os.File{pw}
+			defer func() { _ = pw.Close() }()
 		}
 	}
 
@@ -279,8 +300,16 @@ func (m *StreamManager) runFFmpegOnce(ctx context.Context, ms *managedStream, ca
 	// Read stderr for zero-sweep segment indexing.
 	go m.readStderr(ctx, ms, cam.ID, stderr)
 
-	// Optional motion pipe consumer (only when ai_mode == "ai" && camera.AIEnabled).
-	if motionPipeR != nil {
+	// Optional motion pipe consumer (Unix pipe:3 or Windows 127.0.0.1 loopback TCP).
+	if tcpListener != nil {
+		go func() {
+			conn, accErr := tcpListener.Accept()
+			if accErr != nil {
+				return
+			}
+			m.readMotionPipe(ctx, cam.ID, conn)
+		}()
+	} else if motionPipeR != nil {
 		go m.readMotionPipe(ctx, cam.ID, motionPipeR)
 	}
 
@@ -346,7 +375,7 @@ func (m *StreamManager) flushPreviousSegment(ctx context.Context, ms *managedStr
 	_, _ = m.recRepo.InsertIgnore(ctx, cameraID, path, info.Size(), start, time.Now().UTC())
 }
 
-func (m *StreamManager) readMotionPipe(ctx context.Context, cameraID string, r *os.File) {
+func (m *StreamManager) readMotionPipe(ctx context.Context, cameraID string, r io.ReadCloser) {
 	defer func() { _ = r.Close() }()
 	frameSize := m.cfg.Stage1Width * m.cfg.Stage1Height * 3
 	frame := make([]byte, frameSize)
@@ -366,7 +395,10 @@ func (m *StreamManager) readMotionPipe(ctx context.Context, cameraID string, r *
 	}
 }
 
-func buildFFmpegArgs(rtspURL, segPattern string, segDuration int, enableMotion bool, w, h int) []string {
+func buildFFmpegArgs(rtspURL, segPattern string, segDuration int, enableMotion bool, motionTarget string, w, h int) []string {
+	if motionTarget == "" {
+		motionTarget = "pipe:3"
+	}
 	args := []string{"-hide_banner", "-loglevel", "info"}
 	if strings.HasPrefix(rtspURL, "rtsp://") || strings.HasPrefix(rtspURL, "rtsps://") {
 		args = append(args,
@@ -408,7 +440,7 @@ func buildFFmpegArgs(rtspURL, segPattern string, segDuration int, enableMotion b
 			"-vf", fmt.Sprintf("fps=2,scale=%d:%d", w, h),
 			"-f", "rawvideo",
 			"-pix_fmt", "rgb24",
-			"pipe:3",
+			motionTarget,
 		)
 	}
 	return args
