@@ -78,8 +78,13 @@ jobs:
         run: |
           TAG="${{ github.ref_name }}"
           if [ -z "$TAG" ] || [ "$TAG" = "main" ]; then TAG="dev"; fi
-          docker run --rm -e ORT_VERSION="${ORT_VERSION}" -e TAG="$TAG" -v "$PWD:/src" -w /src golang:1.26-bullseye bash -euo pipefail -c '
-            apt-get update -y && apt-get install -y --no-install-recommends curl tar binutils build-essential
+          docker run --rm -e ORT_VERSION="${ORT_VERSION}" -e TAG="$TAG" -v "$PWD:/src" -w /src debian:bullseye bash -euo pipefail -c '
+            apt-get update -y && apt-get install -y --no-install-recommends curl ca-certificates tar binutils build-essential
+            curl -fL "https://go.dev/dl/go1.26.0.linux-arm64.tar.gz" -o /tmp/go.tgz
+            tar -C /usr/local -xzf /tmp/go.tgz
+            export PATH="/usr/local/go/bin:$PATH"
+            go version
+
             curl -fL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-aarch64-${ORT_VERSION}.tgz" -o /tmp/ort.tgz
             mkdir -p /tmp/ort dist
             tar -xzf /tmp/ort.tgz -C /tmp/ort

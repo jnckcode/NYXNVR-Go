@@ -9,7 +9,14 @@
 #   docker build --platform linux/arm64 -f deploy/Dockerfile.armbian-bullseye -t nyxnvr-go-bullseye .
 #   docker run --rm -v "$(pwd)/bin:/out" nyxnvr-go-bullseye
 
-FROM golang:1.26-bullseye AS builder
+FROM debian:bullseye AS builder
+
+RUN apt-get update -y && apt-get install -y --no-install-recommends curl ca-certificates tar binutils build-essential && \
+    curl -fL "https://go.dev/dl/go1.26.0.linux-arm64.tar.gz" -o /tmp/go.tgz && \
+    tar -C /usr/local -xzf /tmp/go.tgz && \
+    rm -f /tmp/go.tgz && \
+    rm -rf /var/lib/apt/lists/*
+ENV PATH="/usr/local/go/bin:${PATH}"
 
 WORKDIR /src
 COPY go.mod go.sum ./
