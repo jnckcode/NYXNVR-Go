@@ -33,12 +33,13 @@ type frameJob struct {
 
 // EngineConfig represents live runtime tuning controlled from Web UI Settings.
 type EngineConfig struct {
-	Mode          string  `json:"ai_mode"`         // "pure_nvr" | "ai"
-	ModelPath     string  `json:"ai_model_path"`
-	ConfThreshold float32 `json:"confidence_thresh"`
-	IoUThreshold  float32 `json:"iou_thresh"`
-	AllowedLabels map[string]bool
-	InputSize     int
+	Mode           string  `json:"ai_mode"`         // "pure_nvr" | "ai"
+	ContinuousMode bool    `json:"ai_continuous_mode"`
+	ModelPath      string  `json:"ai_model_path"`
+	ConfThreshold  float32 `json:"confidence_thresh"`
+	IoUThreshold   float32 `json:"iou_thresh"`
+	AllowedLabels  map[string]bool
+	InputSize      int
 }
 
 // EngineStatus summarizes active AI runtime state for /api/v1/system/governor & /health.
@@ -235,6 +236,7 @@ func inferInputDims(modelPath string) (int, int) {
 func (e *Engine) SubmitFrame(cameraID string, rgb []byte, width, height int) {
 	e.mu.RLock()
 	mode := e.cfg.Mode
+	continuous := e.cfg.ContinuousMode
 	roi := e.roiCache[cameraID]
 	last := e.lastInfer
 	e.mu.RUnlock()
@@ -243,10 +245,12 @@ func (e *Engine) SubmitFrame(cameraID string, rgb []byte, width, height int) {
 		return
 	}
 
-	// Stage 1: ultra-lightweight pixel diff + ROI mask.
-	hasMotion, _ := e.motion.Detect(cameraID, rgb, width, height, roi)
-	if !hasMotion {
-		return
+	// Stage 1: ultra-lightweight pixel diff + ROI mask (bypassed when Continuous AI Mode is ON).
+	if !continuous {
+		hasMotion, _ := e.motion.Detect(cameraID, rgb, width, height, roi)
+		if !hasMotion {
+			return
+		}
 	}
 
 	// Respect LoadGovernor pacing.

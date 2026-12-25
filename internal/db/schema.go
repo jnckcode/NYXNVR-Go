@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS settings (
 var DefaultSettings = map[string]string{
 	"recording_path":         "./storage/recordings",
 	"ai_mode":                "pure_nvr", // pure_nvr | ai (runtime toggle, no rebuild needed)
+	"ai_continuous_mode":     "0",        // 0 = motion-triggered | 1 = continuous scan (skip Stage 1 gate)
 	"ai_model_path":          "./models/yolov8n_int8.onnx",
 	"ai_model_family":        "auto", // auto | yolov8n | yolo26n
 	"ai_confidence_thresh":   "0.45",

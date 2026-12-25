@@ -157,6 +157,7 @@ func main() {
 				return
 			case changed := <-settingsCh:
 				if _, ok := changed["ai_mode"]; ok ||
+					changed["ai_continuous_mode"] != "" ||
 					changed["ai_model_path"] != "" ||
 					changed["ai_confidence_thresh"] != "" ||
 					changed["ai_confidence_threshold"] != "" ||
@@ -259,11 +260,16 @@ func loadEngineConfig(ctx context.Context, s *core.SettingsService, cfg config.C
 			}
 		}
 	}
+	continuous := false
+	if v, err := s.Get(ctx, "ai_continuous_mode"); err == nil && (v == "1" || v == "true") {
+		continuous = true
+	}
 	return ai.EngineConfig{
-		Mode:          mode,
-		ModelPath:     modelPath,
-		ConfThreshold: conf,
-		IoUThreshold:  iou,
-		InputSize:     cfg.DefaultAIInputSize,
+		Mode:           mode,
+		ContinuousMode: continuous,
+		ModelPath:      modelPath,
+		ConfThreshold:  conf,
+		IoUThreshold:   iou,
+		InputSize:      cfg.DefaultAIInputSize,
 	}
 }

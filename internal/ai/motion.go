@@ -43,8 +43,8 @@ func NewMotionFilter(targetW, targetH int) *MotionFilter {
 	return &MotionFilter{
 		targetW:     targetW,
 		targetH:     targetH,
-		pixelDelta:  25,
-		ratioThresh: 0.02, // 2% changed pixels triggers Stage 2 burst
+		pixelDelta:  18,
+		ratioThresh: 0.008, // 0.8% changed pixels catches distant people/objects reliably on 640x360
 		states:      make(map[string]*camMotionState),
 	}
 }
