@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -347,8 +348,13 @@ func NewServer(d Deps) *http.Server {
 			writeError(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
-		if strings.TrimSpace(body.Name) == "" || strings.TrimSpace(body.RTSPURL) == "" {
+		rtspURL := strings.TrimSpace(body.RTSPURL)
+		if strings.TrimSpace(body.Name) == "" || rtspURL == "" {
 			writeError(w, http.StatusBadRequest, "Camera name and RTSP URL are required")
+			return
+		}
+		if err := validateStreamURL(rtspURL); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		enabled := true
@@ -359,7 +365,7 @@ func NewServer(d Deps) *http.Server {
 		if body.AIEnabled != nil {
 			aiEnabled = *body.AIEnabled
 		}
-		cam, err := d.Cameras.Create(r.Context(), strings.TrimSpace(body.Name), strings.TrimSpace(body.RTSPURL), enabled, aiEnabled, body.ROIConfig)
+		cam, err := d.Cameras.Create(r.Context(), strings.TrimSpace(body.Name), rtspURL, enabled, aiEnabled, body.ROIConfig)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -378,6 +384,14 @@ func NewServer(d Deps) *http.Server {
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid JSON body")
 			return
+		}
+		if in.RTSPURL != nil && strings.TrimSpace(*in.RTSPURL) != "" {
+			cleaned := strings.TrimSpace(*in.RTSPURL)
+			if err := validateStreamURL(cleaned); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			in.RTSPURL = &cleaned
 		}
 		cam, err := d.Cameras.Update(r.Context(), r.PathValue("id"), in)
 		if errors.Is(err, db.ErrNotFound) {
@@ -705,24 +719,60 @@ func NewServer(d Deps) *http.Server {
 
 	// --- Shared Frontend UI (src/public/) ---
 	if info, err := os.Stat(cfg.StaticDir); err == nil && info.IsDir() {
-		fs := http.FileServer(http.Dir(cfg.StaticDir))
+		absStatic, _ := filepath.Abs(cfg.StaticDir)
+		fs := http.FileServer(http.Dir(absStatic))
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/ws/") {
 				writeError(w, http.StatusNotFound, "endpoint not found")
 				return
 			}
-			reqPath := filepath.Join(cfg.StaticDir, filepath.Clean(r.URL.Path))
-			if st, err := os.Stat(reqPath); err == nil && !st.IsDir() {
-				fs.ServeHTTP(w, r)
-				return
+			rel := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), string(os.PathSeparator))
+			reqPath := filepath.Join(absStatic, rel)
+			absReq, _ := filepath.Abs(reqPath)
+			if strings.HasPrefix(absReq, absStatic+string(os.PathSeparator)) {
+				if st, err := os.Stat(absReq); err == nil && !st.IsDir() {
+					fs.ServeHTTP(w, r)
+					return
+				}
 			}
-			http.ServeFile(w, r, filepath.Join(cfg.StaticDir, "index.html"))
+			http.ServeFile(w, r, filepath.Join(absStatic, "index.html"))
 		})
 	}
 
 	return &http.Server{
 		Addr:    fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
-		Handler: mux,
+		Handler: securityMiddleware(mux),
+	}
+}
+
+func securityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+
+		// Cap non-multipart JSON/form request bodies at 1 MiB to prevent memory exhaustion.
+		if r.Body != nil && !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func validateStreamURL(raw string) error {
+	if strings.HasPrefix(raw, "-") {
+		return errors.New("invalid stream URL: must not start with '-'")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return errors.New("invalid stream URL format")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "rtsp", "rtsps", "http", "https":
+		return nil
+	default:
+		return fmt.Errorf("unsupported stream URL scheme %q (allowed: rtsp, rtsps, http, https)", u.Scheme)
 	}
 }
 
