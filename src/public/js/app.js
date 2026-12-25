@@ -1816,6 +1816,10 @@ async function fetchAvailableModels() {
       if (customInput && res.activeModelPath) {
         customInput.value = res.activeModelPath;
       }
+      if (res.fallbackUsed && res.activeModelPath) {
+        const picked = res.activeModelPath.split(/[\\/]/).pop();
+        showToast(`Model auto-selected from models/: ${picked}`, 'info');
+      }
     }
   } catch (err) {
     console.warn('Failed to fetch available models:', err.message);
@@ -1883,10 +1887,12 @@ async function pollSystemMetrics() {
       const sbRamBar = document.getElementById('sb-ram-bar');
       if (sbRamVal) sbRamVal.textContent = `${m.processMemory.rssMb} MB`;
       if (sbRamBar) {
-        // Assume 1024MB total STB RAM budget target
-        const ramPercent = Math.min(100, Math.round((m.processMemory.rssMb / 1024) * 100));
+        // Dynamically scale RAM bar against detected host total memory (fallback 1024MB).
+        const totalBudget = (m.totalMemMb && m.totalMemMb > 0) ? m.totalMemMb : 1024;
+        const usedBasis = (m.usedMemMb && m.usedMemMb > 0) ? m.usedMemMb : m.processMemory.rssMb;
+        const ramPercent = Math.min(100, Math.round((usedBasis / totalBudget) * 100));
         sbRamBar.style.width = `${ramPercent}%`;
-        sbRamBar.style.background = m.processMemory.rssMb > 350 ? 'var(--accent-danger)' : 'var(--accent-purple)';
+        sbRamBar.style.background = ramPercent > 85 ? 'var(--accent-danger)' : 'var(--accent-purple)';
       }
 
       // Sidebar CPU Temperature Telemetry
@@ -1919,8 +1925,12 @@ async function pollSystemMetrics() {
         document.getElementById('diag-free-ram').textContent = `Free: ${m.freeMemMb} MB`;
         document.getElementById('diag-cpu').textContent = `${cpuVal}%`;
         const diagCores = document.getElementById('diag-cores');
-        if (diagCores && m.systemCpuPercent !== undefined) {
-          diagCores.textContent = `NVR: ${cpuVal}% • System: ${m.systemCpuPercent}%`;
+        if (diagCores) {
+          if (m.machine) {
+            diagCores.textContent = `${m.machine.distro} • ${m.machine.arch} • ${m.machine.cpuCores} cores`;
+          } else if (m.systemCpuPercent !== undefined) {
+            diagCores.textContent = `NVR: ${cpuVal}% • System: ${m.systemCpuPercent}%`;
+          }
         }
         document.getElementById('diag-uptime').textContent = `${m.uptimeSeconds}s`;
       }

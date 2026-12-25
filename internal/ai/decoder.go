@@ -248,10 +248,10 @@ func InferModelProfile(path string, sizeBytes int64) types.ModelProfile {
 	family := types.ModelFamilyUnknown
 	layout := types.LayoutRawHead
 	switch {
-	case strings.Contains(lower, "yolo26"):
+	case strings.Contains(lower, "yolo26"), strings.Contains(lower, "yolov26"):
 		family = types.ModelFamilyYOLO26
 		layout = types.LayoutEnd2End
-	case strings.Contains(lower, "yolov8"):
+	case strings.Contains(lower, "yolov8"), strings.Contains(lower, "yolo8"):
 		family = types.ModelFamilyYOLOv8
 		layout = types.LayoutRawHead
 	}
@@ -293,6 +293,54 @@ func ScanModelsDir(dir string) ([]types.ModelProfile, error) {
 		return models[i].Name < models[j].Name
 	})
 	return models, nil
+}
+
+// ResolveModelPath checks whether requestedPath exists on disk (or matches a filename inside modelsDir).
+// If missing or typo'd, it automatically selects the best available .onnx model in modelsDir
+// using priority: yolo26n_int8 -> yolov8n_int8 -> yolo26n -> yolov8n -> first .onnx alphabetically.
+func ResolveModelPath(modelsDir, requestedPath string) (resolved string, fallbackUsed bool, models []types.ModelProfile) {
+	models, _ = ScanModelsDir(modelsDir)
+
+	req := strings.TrimSpace(requestedPath)
+	if req != "" {
+		if st, err := os.Stat(req); err == nil && !st.IsDir() {
+			return req, false, models
+		}
+		// Try resolving bare filename against modelsDir
+		candidate := filepath.Join(modelsDir, filepath.Base(req))
+		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+			return candidate, filepath.Clean(candidate) != filepath.Clean(req), models
+		}
+	}
+
+	if len(models) == 0 {
+		return req, false, models
+	}
+
+	best := models[0]
+	bestRank := modelPriority(best)
+	for _, m := range models[1:] {
+		if r := modelPriority(m); r < bestRank {
+			best = m
+			bestRank = r
+		}
+	}
+	return best.Path, true, models
+}
+
+func modelPriority(m types.ModelProfile) int {
+	switch {
+	case m.Family == types.ModelFamilyYOLO26 && m.Precision == types.PrecisionINT8:
+		return 1
+	case m.Family == types.ModelFamilyYOLOv8 && m.Precision == types.PrecisionINT8:
+		return 2
+	case m.Family == types.ModelFamilyYOLO26:
+		return 3
+	case m.Family == types.ModelFamilyYOLOv8:
+		return 4
+	default:
+		return 5
+	}
 }
 
 // COCOClasses contains the standard 80 COCO object detection class labels.

@@ -8,6 +8,8 @@
 package ai
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/jnckcode/nyxnvr/apps/go-nvr/internal/types"
@@ -109,5 +111,33 @@ func TestInferModelProfile(t *testing.T) {
 		if p.Family != tc.family || p.Precision != tc.precision || p.Layout != tc.layout {
 			t.Fatalf("%s => got %+v, want family=%s precision=%s layout=%s", tc.name, p, tc.family, tc.precision, tc.layout)
 		}
+	}
+}
+
+func TestResolveModelPathFallback(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"custom.onnx", "yolov8n.onnx", "yolov8n_int8.onnx", "yolo26n_int8.onnx"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("dummy"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Typo path must auto-fallback to yolo26n_int8.onnx (highest priority)
+	resolved, fallback, models := ResolveModelPath(dir, filepath.Join(dir, "yolov26n_int8.onnx"))
+	if !fallback {
+		t.Fatal("expected fallbackUsed=true for missing/typo model path")
+	}
+	if filepath.Base(resolved) != "yolo26n_int8.onnx" {
+		t.Fatalf("expected yolo26n_int8.onnx priority fallback, got %s", resolved)
+	}
+	if len(models) != 4 {
+		t.Fatalf("expected 4 scanned models, got %d", len(models))
+	}
+
+	// Exact existing path must be kept without fallback
+	exact := filepath.Join(dir, "yolov8n.onnx")
+	resolved2, fallback2, _ := ResolveModelPath(dir, exact)
+	if fallback2 || resolved2 != exact {
+		t.Fatalf("expected exact %s with fallback=false, got %s (fallback=%v)", exact, resolved2, fallback2)
 	}
 }

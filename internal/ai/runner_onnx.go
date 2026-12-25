@@ -73,6 +73,13 @@ type ortRunner struct {
 	session    *ort.DynamicAdvancedSession
 	inputName  string
 	outputName string
+	inputW     int
+	inputH     int
+}
+
+// InputDims returns the actual model input width/height read from ONNX metadata (implements optional dimsProvider).
+func (r *ortRunner) InputDims() (int, int) {
+	return r.inputW, r.inputH
 }
 
 // DefaultRunnerFactory lazily initializes ONNX Runtime and opens a single-threaded session for modelPath.
@@ -92,6 +99,13 @@ func DefaultRunnerFactory(modelPath string) (InferenceRunner, error) {
 	}
 	if len(inputs) == 0 || len(outputs) == 0 {
 		return nil, fmt.Errorf("invalid onnx model: missing input or output tensor")
+	}
+
+	// Query real [1, 3, H, W] input dimensions from ONNX metadata when static; fall back to filename hint.
+	inW, inH := inferInputDims(modelPath)
+	if dims := inputs[0].Dimensions; len(dims) == 4 && dims[2] > 0 && dims[3] > 0 {
+		inH = int(dims[2])
+		inW = int(dims[3])
 	}
 
 	opts, err := ort.NewSessionOptions()
@@ -117,6 +131,8 @@ func DefaultRunnerFactory(modelPath string) (InferenceRunner, error) {
 		session:    sess,
 		inputName:  inName,
 		outputName: outName,
+		inputW:     inW,
+		inputH:     inH,
 	}, nil
 }
 

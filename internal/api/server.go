@@ -24,6 +24,7 @@ import (
 	"github.com/jnckcode/nyxnvr/apps/go-nvr/internal/config"
 	"github.com/jnckcode/nyxnvr/apps/go-nvr/internal/core"
 	"github.com/jnckcode/nyxnvr/apps/go-nvr/internal/db"
+	"github.com/jnckcode/nyxnvr/apps/go-nvr/internal/util"
 	"github.com/jnckcode/nyxnvr/apps/go-nvr/internal/ws"
 )
 
@@ -72,58 +73,58 @@ func NewServer(d Deps) *http.Server {
 	})
 
 	mux.HandleFunc("GET /api/v1/system/metrics", func(w http.ResponseWriter, r *http.Request) {
-		var m runtime.MemStats
-		runtime.ReadMemStats(&m)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"success": true,
-			"metrics": map[string]any{
-				"memory": map[string]any{
-					"rss_mb":   float64(m.Sys) / (1024 * 1024),
-					"alloc_mb": float64(m.Alloc) / (1024 * 1024),
-				},
-				"goroutines": runtime.NumGoroutine(),
-				"go_version": runtime.Version(),
-			},
+			"metrics": util.CollectMetrics(),
 		})
 	})
 
 	mux.HandleFunc("GET /api/v1/system/governor", func(w http.ResponseWriter, r *http.Request) {
 		if d.AI == nil {
 			writeJSON(w, http.StatusOK, map[string]any{
-				"success": true,
-				"status":  map[string]any{"mode": "pure_nvr", "modelLoaded": false},
+				"success":  true,
+				"status":   map[string]any{"mode": "pure_nvr", "modelLoaded": false},
+				"governor": map[string]any{"tier": "PERFORMANCE", "tierBadge": "PURE NVR", "avgLatencyMs": 0, "samplingFps": 0},
 			})
 			return
 		}
+		st := d.AI.Status()
+		badge := string(st.Governor.Tier)
+		if st.Mode == "pure_nvr" {
+			badge = "PURE NVR"
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"success": true,
-			"status":  d.AI.Status(),
+			"status":  st,
+			"governor": map[string]any{
+				"tier":         st.Governor.Tier,
+				"tierName":     st.Governor.TierName,
+				"tierBadge":    badge,
+				"avgLatencyMs": st.Governor.AvgLatencyMs,
+				"samplingFps":  st.Governor.SamplingFPS,
+				"temperatureC": st.Governor.TemperatureC,
+			},
 		})
 	})
 
 	// --- Models Inventory (supports both /api/v1/models and /api/v1/system/models) ---
 	handleListModels := func(w http.ResponseWriter, r *http.Request) {
-		activePath := cfg.DefaultModelPath
+		requestedPath := cfg.DefaultModelPath
 		if d.Settings != nil {
 			if v, err := d.Settings.Get(r.Context(), "ai_model_path"); err == nil && v != "" {
-				activePath = v
+				requestedPath = v
 			}
 		}
-		absActive, _ := filepath.Abs(activePath)
 
-		models, err := ai.ScanModelsDir(cfg.ModelsDir)
-		if err != nil {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"success":         true,
-				"models_dir":      cfg.ModelsDir,
-				"activeModelPath": activePath,
-				"supported":       []string{"yolov8n (FP32/INT8)", "yolo26n (FP32/INT8)"},
-				"models":          []any{},
-				"warning":         err.Error(),
+		// Rescan models/ fresh on every request and auto-recover from missing/typo paths.
+		activePath, fallbackUsed, models := ai.ResolveModelPath(cfg.ModelsDir, requestedPath)
+		if fallbackUsed && activePath != "" && d.Settings != nil {
+			_, _ = d.Settings.Update(r.Context(), map[string]string{
+				"ai_model_path": activePath,
 			})
-			return
 		}
 
+		absActive, _ := filepath.Abs(activePath)
 		enriched := make([]map[string]any, 0, len(models))
 		for _, m := range models {
 			absPath, _ := filepath.Abs(m.Path)
@@ -150,6 +151,8 @@ func NewServer(d Deps) *http.Server {
 			"success":         true,
 			"models_dir":      cfg.ModelsDir,
 			"activeModelPath": activePath,
+			"fallbackUsed":    fallbackUsed,
+			"previousPath":    requestedPath,
 			"supported":       []string{"yolov8n (FP32/INT8)", "yolo26n (FP32/INT8)"},
 			"models":          enriched,
 		})
@@ -165,8 +168,19 @@ func NewServer(d Deps) *http.Server {
 			writeError(w, http.StatusBadRequest, "modelPath is required")
 			return
 		}
+		selectedPath := strings.TrimSpace(body.ModelPath)
+		if st, err := os.Stat(selectedPath); err != nil || st.IsDir() {
+			// Check bare filename inside modelsDir before rejecting
+			candidate := filepath.Join(cfg.ModelsDir, filepath.Base(selectedPath))
+			if st2, err2 := os.Stat(candidate); err2 == nil && !st2.IsDir() {
+				selectedPath = candidate
+			} else {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("model file not found: %s", selectedPath))
+				return
+			}
+		}
 		updated, err := d.Settings.Update(r.Context(), map[string]string{
-			"ai_model_path": body.ModelPath,
+			"ai_model_path": selectedPath,
 		})
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -174,7 +188,7 @@ func NewServer(d Deps) *http.Server {
 		}
 		activePath := updated["ai_model_path"]
 		if activePath == "" {
-			activePath = body.ModelPath
+			activePath = selectedPath
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"success":         true,
@@ -624,6 +638,21 @@ func NewServer(d Deps) *http.Server {
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "message": "Recording deleted"})
 	})
 
+	mux.HandleFunc("GET /api/v1/snapshots/{filename}", func(w http.ResponseWriter, r *http.Request) {
+		name := filepath.Base(r.PathValue("filename"))
+		if name == "" || name == "." || name == ".." {
+			writeError(w, http.StatusBadRequest, "invalid snapshot filename")
+			return
+		}
+		fullPath := filepath.Join(cfg.SnapshotPath, name)
+		if _, err := os.Stat(fullPath); err != nil {
+			writeError(w, http.StatusNotFound, "Snapshot file missing on disk")
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		http.ServeFile(w, r, fullPath)
+	})
+
 	mux.HandleFunc("GET /api/v1/events/{id}/snapshot", func(w http.ResponseWriter, r *http.Request) {
 		ev, err := d.Events.GetByID(r.Context(), r.PathValue("id"))
 		if errors.Is(err, db.ErrNotFound) {
@@ -634,12 +663,16 @@ func NewServer(d Deps) *http.Server {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		if _, err := os.Stat(ev.SnapshotPath); err != nil {
+		fullPath := ev.SnapshotPath
+		if !filepath.IsAbs(fullPath) {
+			fullPath = filepath.Join(cfg.SnapshotPath, filepath.Base(fullPath))
+		}
+		if _, err := os.Stat(fullPath); err != nil {
 			writeError(w, http.StatusNotFound, "Snapshot file missing on disk")
 			return
 		}
 		w.Header().Set("Content-Type", "image/jpeg")
-		http.ServeFile(w, r, ev.SnapshotPath)
+		http.ServeFile(w, r, fullPath)
 	})
 
 	// --- Storage Retention & WebSockets ---

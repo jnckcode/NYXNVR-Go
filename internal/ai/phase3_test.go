@@ -9,6 +9,9 @@ package ai
 
 import (
 	"context"
+	"image/jpeg"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -179,6 +182,32 @@ func TestEngineRuntimeToggleAndHotReload(t *testing.T) {
 	}
 	if firstRunner != nil && !firstRunner.closed.Load() {
 		t.Fatal("expected runner Close() to be called on unload")
+	}
+}
+
+func TestSaveRGB24JPEG(t *testing.T) {
+	const w, h = 64, 36
+	rgb := make([]byte, w*h*3)
+	for i := 0; i < len(rgb); i += 3 {
+		rgb[i] = 249   // safety orange R
+		rgb[i+1] = 115 // G
+		rgb[i+2] = 22  // B
+	}
+	dst := filepath.Join(t.TempDir(), "snap.jpg")
+	if err := SaveRGB24JPEG(dst, rgb, w, h, 80); err != nil {
+		t.Fatalf("SaveRGB24JPEG failed: %v", err)
+	}
+	f, err := os.Open(dst)
+	if err != nil {
+		t.Fatalf("open snapshot failed: %v", err)
+	}
+	defer f.Close()
+	img, err := jpeg.Decode(f)
+	if err != nil {
+		t.Fatalf("decode JPEG failed: %v", err)
+	}
+	if img.Bounds().Dx() != w || img.Bounds().Dy() != h {
+		t.Fatalf("unexpected decoded bounds: %v", img.Bounds())
 	}
 }
 

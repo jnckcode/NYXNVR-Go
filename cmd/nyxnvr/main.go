@@ -10,11 +10,14 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -68,7 +71,15 @@ func main() {
 	}
 
 	aiCfg := loadEngineConfig(appCtx, settingsSvc, cfg)
-	aiEngine := ai.NewEngine(aiCfg, nil, func(cameraID string, dets []types.Detection, layout types.OutputLayout, latency time.Duration) {
+	aiEngine := ai.NewEngine(aiCfg, nil, nil)
+
+	var (
+		lastSavedMu sync.Mutex
+		lastSaved   = make(map[string]time.Time)
+	)
+	const eventCooldown = 15 * time.Second
+
+	aiEngine.SetFrameDetectionCallback(func(cameraID string, rgb []byte, width, height int, dets []types.Detection, layout types.OutputLayout, latency time.Duration) {
 		// Map to exact JSON format expected by drawDetectionOverlay() in src/public/js/app.js
 		boxes := make([]map[string]any, 0, len(dets))
 		best := dets[0]
@@ -87,20 +98,46 @@ func main() {
 			})
 		}
 
-		// Broadcast overlay boxes immediately for smooth real-time bounding boxes.
-		hub.BroadcastEvent(map[string]any{
+		// Persist event + JPEG snapshot at most once per cooldown window per camera to avoid spamming SQLite/disk.
+		var persistedEvent map[string]any
+		now := time.Now().UTC()
+		lastSavedMu.Lock()
+		shouldSave := now.Sub(lastSaved[cameraID]) >= eventCooldown
+		if shouldSave {
+			lastSaved[cameraID] = now
+		}
+		lastSavedMu.Unlock()
+
+		if shouldSave {
+			snapFile := fmt.Sprintf("%s_%d.jpg", cameraID, now.Unix())
+			snapFull := filepath.Join(cfg.SnapshotPath, snapFile)
+			if err := ai.SaveRGB24JPEG(snapFull, rgb, width, height, 80); err != nil {
+				log.Printf("[Events] Snapshot save failed [%s]: %v", cameraID, err)
+			} else if ev, err := eventRepo.Insert(appCtx, cameraID, best.Label, best.Confidence, snapFile); err != nil {
+				log.Printf("[Events] SQLite insert failed [%s]: %v", cameraID, err)
+			} else {
+				persistedEvent = map[string]any{
+					"id":            ev.ID,
+					"camera_id":     ev.CameraID,
+					"label":         ev.Label,
+					"confidence":    ev.Confidence,
+					"snapshot_path": ev.SnapshotPath,
+					"timestamp":     ev.Timestamp.Format(time.RFC3339),
+				}
+			}
+		}
+
+		msg := map[string]any{
 			"type":      "DETECTION_EVENT",
 			"cameraId":  cameraID,
 			"layout":    layout,
 			"latencyMs": float64(latency.Microseconds()) / 1000.0,
 			"boxes":     boxes,
-			"event": map[string]any{
-				"camera_id":  cameraID,
-				"label":      best.Label,
-				"confidence": best.Confidence,
-				"timestamp":  time.Now().UTC().Format(time.RFC3339),
-			},
-		})
+		}
+		if persistedEvent != nil {
+			msg["event"] = persistedEvent
+		}
+		hub.BroadcastEvent(msg)
 	})
 	aiEngine.Start(appCtx)
 
@@ -193,9 +230,16 @@ func main() {
 
 func loadEngineConfig(ctx context.Context, s *core.SettingsService, cfg config.Config) ai.EngineConfig {
 	mode, _ := s.Get(ctx, "ai_mode")
-	modelPath, _ := s.Get(ctx, "ai_model_path")
-	if modelPath == "" {
-		modelPath = cfg.DefaultModelPath
+	requestedPath, _ := s.Get(ctx, "ai_model_path")
+	if requestedPath == "" {
+		requestedPath = cfg.DefaultModelPath
+	}
+
+	// Auto-resolve missing/typo model paths against the actual models/ directory and self-heal SQLite.
+	modelPath, fallbackUsed, _ := ai.ResolveModelPath(cfg.ModelsDir, requestedPath)
+	if fallbackUsed && modelPath != "" && modelPath != requestedPath {
+		log.Printf("[Models] Configured model %q not found — auto-selected %q from %s", requestedPath, modelPath, cfg.ModelsDir)
+		_, _ = s.Update(ctx, map[string]string{"ai_model_path": modelPath})
 	}
 	conf := cfg.DefaultConfThresh
 	for _, key := range []string{"ai_confidence_threshold", "ai_confidence_thresh"} {

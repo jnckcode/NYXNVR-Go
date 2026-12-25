@@ -21,6 +21,9 @@ import (
 // DetectionCallback receives normalized detections [0..1] after Stage 2 inference completes.
 type DetectionCallback func(cameraID string, detections []types.Detection, layout types.OutputLayout, latency time.Duration)
 
+// FrameDetectionCallback receives normalized detections along with the raw RGB24 frame for JPEG snapshot persistence.
+type FrameDetectionCallback func(cameraID string, rgb []byte, width, height int, detections []types.Detection, layout types.OutputLayout, latency time.Duration)
+
 type frameJob struct {
 	cameraID string
 	rgb      []byte
@@ -54,6 +57,7 @@ type Engine struct {
 	letterbox *LetterboxBuffer
 	factory   RunnerFactory
 	onDetect  DetectionCallback
+	onFrame   FrameDetectionCallback
 
 	mu             sync.RWMutex
 	cfg            EngineConfig
@@ -157,6 +161,13 @@ func (e *Engine) Configure(next EngineConfig) {
 	}
 }
 
+// SetFrameDetectionCallback registers a handler receiving raw RGB24 frames alongside detections for snapshot saving.
+func (e *Engine) SetFrameDetectionCallback(fn FrameDetectionCallback) {
+	e.mu.Lock()
+	e.onFrame = fn
+	e.mu.Unlock()
+}
+
 // SetCameraROI updates the cached ROI polygon for a camera.
 func (e *Engine) SetCameraROI(cameraID, rawJSON string) {
 	pts := ParseROIPolygon(rawJSON)
@@ -190,8 +201,13 @@ func (e *Engine) ReloadModel(modelPath string) {
 		_ = (*oldPtr).Close()
 	}
 
-	// Match LetterboxBuffer dimensions to fixed-input models (e.g., 416x256, 320x320, 640x640).
+	// Prefer real ONNX metadata input dimensions (when runner implements InputDims), else filename hint.
 	targetW, targetH := inferInputDims(modelPath)
+	if dp, ok := next.(interface{ InputDims() (int, int) }); ok {
+		if dw, dh := dp.InputDims(); dw > 0 && dh > 0 {
+			targetW, targetH = dw, dh
+		}
+	}
 	e.mu.Lock()
 	if e.letterbox.TargetW != targetW || e.letterbox.TargetH != targetH {
 		e.letterbox = NewLetterboxBuffer(targetW, targetH)
@@ -328,8 +344,15 @@ func (e *Engine) runOne(job frameJob) {
 		return
 	}
 
-	if e.onDetect != nil && len(dets) > 0 {
-		e.onDetect(job.cameraID, dets, layout, dur)
+	if len(dets) > 0 {
+		e.mu.RLock()
+		frameCb := e.onFrame
+		e.mu.RUnlock()
+		if frameCb != nil {
+			frameCb(job.cameraID, job.rgb, job.width, job.height, dets, layout, dur)
+		} else if e.onDetect != nil {
+			e.onDetect(job.cameraID, dets, layout, dur)
+		}
 	}
 }
 
