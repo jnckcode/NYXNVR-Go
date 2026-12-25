@@ -63,13 +63,18 @@ type Engine struct {
 	mu             sync.RWMutex
 	cfg            EngineConfig
 	roiCache       map[string][]Point
-	lastInfer      time.Time
+	lastInferByCam map[string]time.Time
 	fallbackReason string
 
-	runner  atomic.Pointer[InferenceRunner]
-	queue   chan frameJob // capacity 1: non-blocking drop keeps latency real-time
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	// Fair round-robin per-camera pending slots so one busy camera never starves another.
+	queueMu sync.Mutex
+	pending map[string]frameJob
+	order   []string
+	notify  chan struct{}
+
+	runner atomic.Pointer[InferenceRunner]
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
 }
 
 func NewEngine(cfg EngineConfig, factory RunnerFactory, onDetect DetectionCallback) *Engine {
@@ -89,14 +94,16 @@ func NewEngine(cfg EngineConfig, factory RunnerFactory, onDetect DetectionCallba
 		cfg.Mode = "pure_nvr"
 	}
 	return &Engine{
-		motion:    NewMotionFilter(160, 90),
-		governor:  NewLoadGovernor(),
-		letterbox: NewLetterboxBuffer(cfg.InputSize, cfg.InputSize),
-		factory:   factory,
-		onDetect:  onDetect,
-		cfg:       cfg,
-		roiCache:  make(map[string][]Point),
-		queue:     make(chan frameJob, 1),
+		motion:         NewMotionFilter(160, 90),
+		governor:       NewLoadGovernor(),
+		letterbox:      NewLetterboxBuffer(cfg.InputSize, cfg.InputSize),
+		factory:        factory,
+		onDetect:       onDetect,
+		cfg:            cfg,
+		roiCache:       make(map[string][]Point),
+		lastInferByCam: make(map[string]time.Time),
+		pending:        make(map[string]frameJob),
+		notify:         make(chan struct{}, 1),
 	}
 }
 
@@ -232,13 +239,13 @@ func inferInputDims(modelPath string) (int, int) {
 	}
 }
 
-// SubmitFrame feeds a Stage 1 RGB24 frame. It immediately returns when in pure_nvr mode or when Stage 2 is busy.
+// SubmitFrame feeds a Stage 1 RGB24 frame into that camera's dedicated pending slot (round-robin fairness).
 func (e *Engine) SubmitFrame(cameraID string, rgb []byte, width, height int) {
 	e.mu.RLock()
 	mode := e.cfg.Mode
 	continuous := e.cfg.ContinuousMode
 	roi := e.roiCache[cameraID]
-	last := e.lastInfer
+	last := e.lastInferByCam[cameraID]
 	e.mu.RUnlock()
 
 	if mode != "ai" || e.runner.Load() == nil {
@@ -253,8 +260,8 @@ func (e *Engine) SubmitFrame(cameraID string, rgb []byte, width, height int) {
 		}
 	}
 
-	// Respect LoadGovernor pacing.
-	if time.Since(last) < e.governor.SamplingInterval() {
+	// Respect LoadGovernor pacing PER CAMERA (one camera never blocks another camera).
+	if !last.IsZero() && time.Since(last) < e.governor.SamplingInterval() {
 		return
 	}
 
@@ -262,9 +269,16 @@ func (e *Engine) SubmitFrame(cameraID string, rgb []byte, width, height int) {
 	cp := make([]byte, len(rgb))
 	copy(cp, rgb)
 
-	// Non-blocking backpressure: drop frame if worker is already inferring.
+	e.queueMu.Lock()
+	if _, exists := e.pending[cameraID]; !exists {
+		e.order = append(e.order, cameraID)
+	}
+	// Replace only this camera's stale slot so the latest frame is inferred next round.
+	e.pending[cameraID] = frameJob{cameraID: cameraID, rgb: cp, width: width, height: height}
+	e.queueMu.Unlock()
+
 	select {
-	case e.queue <- frameJob{cameraID: cameraID, rgb: cp, width: width, height: height}:
+	case e.notify <- struct{}{}:
 	default:
 	}
 }
@@ -297,14 +311,37 @@ func (e *Engine) Governor() *LoadGovernor {
 	return e.governor
 }
 
+func (e *Engine) popNextJob() (frameJob, bool) {
+	e.queueMu.Lock()
+	defer e.queueMu.Unlock()
+	for len(e.order) > 0 {
+		camID := e.order[0]
+		e.order = e.order[1:]
+		if job, ok := e.pending[camID]; ok {
+			delete(e.pending, camID)
+			return job, true
+		}
+	}
+	return frameJob{}, false
+}
+
 func (e *Engine) workerLoop(ctx context.Context) {
 	defer e.wg.Done()
 	for {
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			job, ok := e.popNextJob()
+			if !ok {
+				break
+			}
+			e.runOne(job)
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case job := <-e.queue:
-			e.runOne(job)
+		case <-e.notify:
 		}
 	}
 }
@@ -328,7 +365,7 @@ func (e *Engine) runOne(job frameJob) {
 	dur := time.Since(start)
 
 	e.mu.Lock()
-	e.lastInfer = time.Now()
+	e.lastInferByCam[job.cameraID] = time.Now()
 	e.mu.Unlock()
 	e.governor.RecordInference(dur, 0)
 

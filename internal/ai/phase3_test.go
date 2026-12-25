@@ -211,3 +211,47 @@ func TestSaveRGB24JPEG(t *testing.T) {
 	}
 }
 
+func TestEngineFairRoundRobinMultiCamera(t *testing.T) {
+	seen := make(chan string, 4)
+	factory := func(modelPath string) (InferenceRunner, error) {
+		return &mockRunner{
+			profile: InferModelProfile(modelPath, 1024),
+			output:  []float32{200, 180, 440, 460, 0.90, 14}, // class 14 = bird
+			shape:   []int64{1, 1, 6},
+		}, nil
+	}
+
+	eng := NewEngine(EngineConfig{
+		Mode:           "ai",
+		ContinuousMode: true,
+		ModelPath:      "models/yolo26n_int8.onnx",
+		ConfThreshold:  0.30,
+		InputSize:      640,
+	}, factory, func(camID string, dets []types.Detection, _ types.OutputLayout, _ time.Duration) {
+		if len(dets) == 1 && dets[0].Label == "bird" {
+			seen <- camID
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	eng.Start(ctx)
+	defer eng.Stop()
+
+	frame := make([]byte, 640*360*3)
+	// Submit both cameras back-to-back; neither must starve the other.
+	eng.SubmitFrame("cam1", frame, 640, 360)
+	eng.SubmitFrame("cam2", frame, 640, 360)
+
+	got := map[string]bool{}
+	timeout := time.After(2 * time.Second)
+	for len(got) < 2 {
+		select {
+		case id := <-seen:
+			got[id] = true
+		case <-timeout:
+			t.Fatalf("camera starvation! only processed: %v", got)
+		}
+	}
+}
+

@@ -98,6 +98,14 @@ func (r *RecordingRepo) InsertIgnore(ctx context.Context, cameraID, filePath str
 	return id, err
 }
 
+// UpdateByPath refreshes final file size and end_time when a segment closes.
+func (r *RecordingRepo) UpdateByPath(ctx context.Context, filePath string, fileSize int64, end time.Time) error {
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE recordings SET file_size = ?, end_time = ? WHERE file_path = ?
+	`, fileSize, end.UTC().Format(time.RFC3339), filePath)
+	return err
+}
+
 func (r *RecordingRepo) GetByID(ctx context.Context, id string) (*types.Recording, error) {
 	var rec types.Recording
 	var startRaw, endRaw string

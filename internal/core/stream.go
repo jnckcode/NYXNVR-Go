@@ -350,10 +350,14 @@ func (m *StreamManager) readStderr(ctx context.Context, ms *managedStream, camer
 		if matches := openingSegmentRe.FindStringSubmatch(line); len(matches) == 2 {
 			newPath := filepath.Clean(matches[1])
 			m.flushPreviousSegment(ctx, ms, cameraID)
+			now := time.Now().UTC()
+			estEnd := now.Add(time.Duration(m.cfg.SegmentDurationSec) * time.Second)
 			ms.mu.Lock()
 			ms.prevSegment = newPath
-			ms.prevStart = time.Now().UTC()
+			ms.prevStart = now
 			ms.mu.Unlock()
+			// Index segment immediately on open so fresh AI snapshots can jump to playback right away.
+			_, _ = m.recRepo.InsertIgnore(ctx, cameraID, newPath, 0, now, estEnd)
 		}
 	}
 }
@@ -372,6 +376,7 @@ func (m *StreamManager) flushPreviousSegment(ctx context.Context, ms *managedStr
 	if err != nil || info.Size() == 0 {
 		return
 	}
+	_ = m.recRepo.UpdateByPath(ctx, path, info.Size(), time.Now().UTC())
 	_, _ = m.recRepo.InsertIgnore(ctx, cameraID, path, info.Size(), start, time.Now().UTC())
 }
 
@@ -410,13 +415,14 @@ func buildFFmpegArgs(rtspURL, segPattern string, segDuration int, enableMotion b
 	}
 	args = append(args,
 		"-i", rtspURL,
-		// Output 1: Continuous MP4 segmenter (-c:v copy, zero re-encoding)
+		// Output 1: Continuous fMP4 segmenter (-c:v copy, immediately playable even while recording)
 		"-map", "0:v:0",
 		"-c:v", "copy",
 		"-an",
 		"-f", "segment",
 		"-segment_time", fmt.Sprintf("%d", segDuration),
 		"-segment_format", "mp4",
+		"-segment_format_options", "movflags=+frag_keyframe+empty_moov+default_base_moof",
 		"-reset_timestamps", "1",
 		"-strftime", "1",
 		segPattern,

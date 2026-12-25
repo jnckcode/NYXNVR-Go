@@ -1178,9 +1178,12 @@ function jumpToEventPlayback() {
 function jumpToPlaybackDirect(cameraId, timestamp) {
   const dateStr = timestamp ? timestamp.split('T')[0] : new Date().toISOString().split('T')[0];
 
+  // Store exact target so loadRecordings() locks onto the event's camera, segment, and timestamp offset.
+  state.pendingPlayback = { cameraId, timestamp };
+
   // Populate and set playback selects
   const pbCamSelect = document.getElementById('playback-camera-select');
-  if (pbCamSelect) pbCamSelect.value = cameraId;
+  if (pbCamSelect && cameraId) pbCamSelect.value = cameraId;
   const pbDateSelect = document.getElementById('playback-date-select');
   if (pbDateSelect) pbDateSelect.value = dateStr;
 
@@ -1299,24 +1302,58 @@ function initRecordingsTab() {
 }
 
 async function loadRecordings() {
-  const cameraId = document.getElementById('playback-camera-select')?.value;
+  const pbCamSelect = document.getElementById('playback-camera-select');
+  const pending = state.pendingPlayback || null;
+  state.pendingPlayback = null;
+
+  if (pending?.cameraId && pbCamSelect) {
+    pbCamSelect.value = pending.cameraId;
+  }
+
+  const cameraId = pending?.cameraId || pbCamSelect?.value;
   const listEl = document.getElementById('recordings-list');
   if (!listEl) return;
 
   listEl.innerHTML = '<div class="p-3 text-muted">Loading recorded chunks...</div>';
 
   try {
-    const res = await API.getRecordings({ cameraId, limit: 50 });
+    const res = await API.getRecordings({ cameraId, limit: 100 });
     listEl.innerHTML = '';
 
-    if (res.recordings.length === 0) {
+    if (!res.recordings || res.recordings.length === 0) {
       listEl.innerHTML = '<div class="p-4 text-muted text-center">No video recording segments found for this filter.</div>';
       return;
     }
 
+    // Choose exact segment covering the clicked AI event timestamp (or closest segment), else newest.
+    let targetIdx = 0;
+    let seekSeconds = 0;
+    if (pending?.timestamp) {
+      const targetMs = new Date(pending.timestamp).getTime();
+      if (!Number.isNaN(targetMs)) {
+        let bestDiff = Infinity;
+        res.recordings.forEach((rec, i) => {
+          const s = new Date(rec.start_time).getTime();
+          const e = new Date(rec.end_time).getTime();
+          if (targetMs >= s && targetMs <= e) {
+            targetIdx = i;
+            bestDiff = 0;
+            seekSeconds = Math.max(0, (targetMs - s) / 1000);
+          } else if (bestDiff > 0) {
+            const diff = Math.min(Math.abs(targetMs - s), Math.abs(targetMs - e));
+            if (diff < bestDiff) {
+              bestDiff = diff;
+              targetIdx = i;
+              seekSeconds = targetMs >= s ? Math.max(0, (targetMs - s) / 1000) : 0;
+            }
+          }
+        });
+      }
+    }
+
     res.recordings.forEach((rec, idx) => {
       const item = document.createElement('div');
-      item.className = `rec-item ${idx === 0 ? 'active' : ''}`;
+      item.className = `rec-item ${idx === targetIdx ? 'active' : ''}`;
       const sizeMb = Math.round((rec.file_size / (1024 * 1024)) * 10) / 10;
       const startStr = new Date(rec.start_time).toLocaleTimeString();
       const endStr = new Date(rec.end_time).toLocaleTimeString();
@@ -1324,7 +1361,7 @@ async function loadRecordings() {
       item.innerHTML = `
         <div>
           <div style="font-weight: 600; font-size: 0.85rem;">${startStr} - ${endStr}</div>
-          <div class="text-muted" style="font-size: 0.75rem;">${sizeMb} MB • 5-min Chunk</div>
+          <div class="text-muted" style="font-size: 0.75rem;">${sizeMb > 0 ? sizeMb + ' MB' : 'LIVE'} • Segment</div>
         </div>
         <button class="btn btn-secondary btn-sm" onclick="playRecording('${rec.id}', '${startStr}')">Play</button>
       `;
@@ -1332,23 +1369,34 @@ async function loadRecordings() {
       listEl.appendChild(item);
     });
 
-    if (res.recordings.length > 0) {
-      playRecording(res.recordings[0].id, new Date(res.recordings[0].start_time).toLocaleTimeString());
-    }
+    const chosen = res.recordings[targetIdx];
+    playRecording(chosen.id, new Date(chosen.start_time).toLocaleTimeString(), seekSeconds);
   } catch (err) {
     listEl.innerHTML = `<div class="p-3 text-danger">Error: ${err.message}</div>`;
   }
 }
 
-function playRecording(id, label) {
+function playRecording(id, label, seekSeconds = 0) {
   const video = document.getElementById('playback-video');
   const info = document.getElementById('playback-info-bar');
   if (video) {
     video.src = `/api/v1/recordings/file/${id}`;
+    if (seekSeconds > 1) {
+      const onLoaded = () => {
+        try {
+          if (video.duration && seekSeconds < video.duration) {
+            video.currentTime = seekSeconds;
+          }
+        } catch (e) {}
+        video.removeEventListener('loadedmetadata', onLoaded);
+      };
+      video.addEventListener('loadedmetadata', onLoaded);
+    }
     video.play().catch(() => {});
   }
   if (info) {
-    info.textContent = `Now Playing: Chunk from ${label} (Direct MP4 Passthrough)`;
+    const seekTag = seekSeconds > 1 ? ` (+${Math.round(seekSeconds)}s)` : '';
+    info.textContent = `Now Playing: Chunk from ${label}${seekTag} (Direct fMP4 Passthrough)`;
   }
 }
 
